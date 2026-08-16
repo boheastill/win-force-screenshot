@@ -9,3 +9,5 @@ venv/
 .vscode/
 *.png
 *.jpg
+build/
+dist/

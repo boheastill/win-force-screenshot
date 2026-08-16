@@ -23,6 +23,8 @@ if %errorlevel% neq 0 (
 for %%I in ("%~dp0..") do set "ROOT_DIR=%%~fI"
 set "SRC_FILE=%ROOT_DIR%\src\force_screenshot.py"
 set "REQ_FILE=%ROOT_DIR%\requirements.txt"
+set "STANDALONE_EXE=%ROOT_DIR%\dist\win-force-screenshot.exe"
+if not exist "%STANDALONE_EXE%" set "STANDALONE_EXE=%ROOT_DIR%\win-force-screenshot.exe"
 
 pushd "%ROOT_DIR%"
 
@@ -31,7 +33,21 @@ echo   Win-Force-Screenshot 全局强制截屏服务 - 一键安装
 echo ========================================================
 echo.
 
-:: 3. 智能探测 Python / pythonw 环境 (支持 venv, conda, 官方安装包, py 启动器)
+set "EXEC_PATH="
+set "EXEC_ARGS="
+
+:: 优先检测是否存在单文件独立绿色程序 (新机器 0 依赖免装 Python)
+if exist "%STANDALONE_EXE%" (
+    echo [模式] 发现单文件独立绿色版程序！
+    echo       路径: %STANDALONE_EXE%
+    echo       优势: 新机器无需安装 Python 与任何依赖环境。
+    set "EXEC_PATH=%STANDALONE_EXE%"
+    set "EXEC_ARGS="
+    goto :register_task
+)
+
+:: 源码运行模式：智能探测 Python / pythonw 环境
+echo [模式] 未发现打包版 EXE，使用源码 Python 解释器运行...
 set "PYTHON_EXE="
 set "PYTHONW_EXE="
 
@@ -79,7 +95,7 @@ if not defined PYTHONW_EXE (
 if not defined PYTHONW_EXE (
     echo ❌ 未能找到可用的标准 Python 环境！
     echo    请安装官方 Python (https://www.python.org/) 并勾选【Add python.exe to PATH】。
-    echo    注：暂不支持 Microsoft Store 版本的沙盒隔离 Python。
+    echo    或运行 scripts\build_standalone.bat 生成免 Python 单文件绿色版。
     echo.
     popd
     pause
@@ -95,8 +111,7 @@ echo       后台运行: %PYTHONW_EXE%
 echo       包管理器: %PYTHON_EXE%
 echo.
 
-:: 4. 安装依赖库并展示有效反馈
-echo [2/3] 检查并同步 Python 依赖环境 (PyQt6, Pillow)...
+echo [2/3] 检查并同步 Python 依赖环境 (PyQt6, Pillow, pynput)...
 "%PYTHON_EXE%" -m pip install -r "%REQ_FILE%" --disable-pip-version-check
 if %errorlevel% neq 0 (
     echo.
@@ -106,20 +121,32 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-:: 5. 清理旧实例 (使用 PowerShell 替代已废弃的 WMIC)
+set "EXEC_PATH=%PYTHONW_EXE%"
+set "EXEC_ARGS=\"%SRC_FILE%\""
+
+:register_task
 echo.
 echo [3/3] 注册 Windows 计划任务 (最高管理员特权开机自启)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*force_screenshot.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*force_screenshot*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
-:: 6. 通过 PowerShell 注册强健计划任务 (解决电池断电、72小时超时与引号转义)
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$action = New-ScheduledTaskAction -Execute '%PYTHONW_EXE%' -Argument '\"%SRC_FILE%\"' -WorkingDirectory '%ROOT_DIR%';" ^
-    "$trigger = New-ScheduledTaskTrigger -AtLogOn;" ^
-    "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest;" ^
-    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1);" ^
-    "$task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings;" ^
-    "Register-ScheduledTask -TaskName 'ForceScreenshotService' -InputObject $task -Force | Out-Null"
+if not defined EXEC_ARGS (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+        "$action = New-ScheduledTaskAction -Execute '%EXEC_PATH%' -WorkingDirectory '%ROOT_DIR%';" ^
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn;" ^
+        "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest;" ^
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1);" ^
+        "$task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings;" ^
+        "Register-ScheduledTask -TaskName 'ForceScreenshotService' -InputObject $task -Force | Out-Null"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+        "$action = New-ScheduledTaskAction -Execute '%EXEC_PATH%' -Argument '%EXEC_ARGS%' -WorkingDirectory '%ROOT_DIR%';" ^
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn;" ^
+        "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest;" ^
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1);" ^
+        "$task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings;" ^
+        "Register-ScheduledTask -TaskName 'ForceScreenshotService' -InputObject $task -Force | Out-Null"
+)
 
 if %errorlevel% equ 0 (
     echo.

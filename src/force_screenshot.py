@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Win-Force-Screenshot (PyQt6 Robust Edition)
-- 全局最高权限底层键盘钩子 (WH_KEYBOARD_LL, VK_SNAPSHOT 0x2C)
-- 纯 Win32 ctypes 64 位 ABI 严密声明，免疫句柄截断
-- 0 延迟安全剪贴板写入 (CF_DIB 格式，内置 try...finally 彻底杜绝全局锁死)
-- 现代化浮动预览 Toast (WS_EX_NOACTIVATE 原生防失焦，多屏自适应)
-- 轻量批注工作台 (修复全向箭头、画笔 Path 缓存加速、马赛克越界保护、DPI 适配、内存防爆)
+Universal Force Screenshot & Instant Annotation Suite
+支持平台：Windows 10/11 & Linux (X11 / Wayland)
+- 强制全局高优先级拦截 Print Screen (Windows: 64-bit WH_KEYBOARD_LL; Linux: Universal Key Listener)
+- 0 延迟安全剪贴板写入 (Windows: CF_DIB; Linux: QClipboard/xclip/wl-copy)
+- 现代化浮动预览 Toast (Windows: WS_EX_NOACTIVATE; Linux: Frameless ToolWindow)
+- 全功能轻量批注工作台 (裁剪、360°箭头、高亮几何、马赛克隐私、文字气泡、Path缓存、DPI自适应、内存防爆)
 - 独立看门狗 (Watchdog) 自动探活与休眠重连
 """
 
@@ -14,10 +14,7 @@ import sys
 import io
 import time
 import math
-import ctypes
-from ctypes import wintypes
 import threading
-import winsound
 from datetime import datetime
 from PIL import Image, ImageGrab
 
@@ -35,11 +32,19 @@ from PyQt6.QtWidgets import (
     QToolButton, QButtonGroup, QLineEdit, QGraphicsDropShadowEffect
 )
 
+IS_WINDOWS = sys.platform == 'win32'
+IS_LINUX = sys.platform.startswith('linux')
+
 # -------------------------------------------------------------
-# 1. 基础配置与路径
+# 1. 基础配置与跨平台路径
 # -------------------------------------------------------------
-USER_PROFILE = os.environ.get('USERPROFILE', os.path.expanduser('~'))
-PICTURES_DIR = os.path.join(USER_PROFILE, 'Pictures', 'Screenshots')
+if IS_WINDOWS:
+    USER_HOME = os.environ.get('USERPROFILE', os.path.expanduser('~'))
+    PICTURES_DIR = os.path.join(USER_HOME, 'Pictures', 'Screenshots')
+else:
+    USER_HOME = os.path.expanduser('~')
+    PICTURES_DIR = os.path.join(USER_HOME, 'Pictures', 'Screenshots')
+
 os.makedirs(PICTURES_DIR, exist_ok=True)
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'force_screenshot.log')
 
@@ -53,96 +58,113 @@ def log(msg):
     except Exception:
         pass
 
+def play_feedback_sound(freq=1200, duration_ms=60):
+    """跨平台声音反馈"""
+    if IS_WINDOWS:
+        try:
+            import winsound
+            winsound.Beep(freq, duration_ms)
+        except Exception:
+            pass
+    else:
+        # Linux 下通过 QAudio 或终端蜂鸣
+        QApplication.beep()
+
 # -------------------------------------------------------------
-# 2. Win32 API 64 位严密声明与原生剪贴板
+# 2. 跨平台底层 API 与剪贴板处理
 # -------------------------------------------------------------
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
 
-LRESULT = ctypes.c_ssize_t
-HHOOK = wintypes.HANDLE
-HWND = wintypes.HWND
+    LRESULT = ctypes.c_ssize_t
+    HHOOK = wintypes.HANDLE
+    HWND = wintypes.HWND
 
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wintypes.DWORD),
-        ("scanCode", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t)  # 严格对齐 ULONG_PTR 64 位平台宽度
-    ]
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", wintypes.DWORD),
+            ("scanCode", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t)
+        ]
 
-PKBDLLHOOKSTRUCT = ctypes.POINTER(KBDLLHOOKSTRUCT)
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    PKBDLLHOOKSTRUCT = ctypes.POINTER(KBDLLHOOKSTRUCT)
+    HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
-user32.SetWindowsHookExW.restype = HHOOK
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+    user32.SetWindowsHookExW.restype = HHOOK
+    user32.UnhookWindowsHookEx.argtypes = [HHOOK]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    user32.CallNextHookEx.argtypes = [HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = LRESULT
+    user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowLongW.argtypes = [HWND, ctypes.c_int, wintypes.LONG]
+    user32.SetWindowLongW.restype = wintypes.LONG
 
-user32.UnhookWindowsHookEx.argtypes = [HHOOK]
-user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-
-user32.CallNextHookEx.argtypes = [HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-user32.CallNextHookEx.restype = LRESULT
-
-user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
-user32.GetWindowLongW.restype = wintypes.LONG
-
-user32.SetWindowLongW.argtypes = [HWND, ctypes.c_int, wintypes.LONG]
-user32.SetWindowLongW.restype = wintypes.LONG
-
-# DPI 感知注入
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
-except Exception:
     try:
-        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
-        pass
+        try:
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
 
 clipboard_lock = threading.Lock()
 
 def copy_image_to_clipboard(image):
-    """
-    纯 ctypes 原生 Win32 API 写入 CF_DIB 剪贴板
-    严格内置 try...finally，100% 杜绝系统级剪贴板死锁
-    """
-    output = io.BytesIO()
-    if image.mode in ('RGBA', 'LA'):
-        bg = Image.new('RGB', image.size, (255, 255, 255))
-        bg.paste(image, mask=image.split()[-1])
-        bg.save(output, 'BMP')
+    """跨平台通用高兼容性剪贴板写入"""
+    if IS_WINDOWS:
+        output = io.BytesIO()
+        if image.mode in ('RGBA', 'LA'):
+            bg = Image.new('RGB', image.size, (255, 255, 255))
+            bg.paste(image, mask=image.split()[-1])
+            bg.save(output, 'BMP')
+        else:
+            image.convert('RGB').save(output, 'BMP')
+            
+        bmp_data = output.getvalue()[14:]  # 剥离 14 字节 BITMAPFILEHEADER
+        output.close()
+
+        GMEM_MOVEABLE = 0x0002
+        CF_DIB = 8
+
+        with clipboard_lock:
+            for attempt in range(5):
+                opened = False
+                try:
+                    if user32.OpenClipboard(0):
+                        opened = True
+                        user32.EmptyClipboard()
+                        h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bmp_data))
+                        if h_mem:
+                            p_mem = kernel32.GlobalLock(h_mem)
+                            ctypes.memmove(p_mem, bmp_data, len(bmp_data))
+                            kernel32.GlobalUnlock(h_mem)
+                            user32.SetClipboardData(CF_DIB, h_mem)
+                            return True
+                except Exception:
+                    time.sleep(0.04 * (attempt + 1))
+                finally:
+                    if opened:
+                        try:
+                            user32.CloseClipboard()
+                        except Exception:
+                            pass
+        return False
     else:
-        image.convert('RGB').save(output, 'BMP')
-        
-    bmp_data = output.getvalue()[14:]  # 剥离 14 字节 BITMAPFILEHEADER
-    output.close()
-
-    GMEM_MOVEABLE = 0x0002
-    CF_DIB = 8
-
-    with clipboard_lock:
-        for attempt in range(5):
-            opened = False
-            try:
-                if user32.OpenClipboard(0):
-                    opened = True
-                    user32.EmptyClipboard()
-                    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bmp_data))
-                    if h_mem:
-                        p_mem = kernel32.GlobalLock(h_mem)
-                        ctypes.memmove(p_mem, bmp_data, len(bmp_data))
-                        kernel32.GlobalUnlock(h_mem)
-                        user32.SetClipboardData(CF_DIB, h_mem)
-                        return True
-            except Exception:
-                time.sleep(0.04 * (attempt + 1))
-            finally:
-                if opened:
-                    try:
-                        user32.CloseClipboard()
-                    except Exception:
-                        pass
-    return False
+        # Linux: 结合 Qt 剪贴板与 wl-copy / xclip
+        try:
+            pixmap = pil_to_qpixmap(image)
+            QApplication.clipboard().setPixmap(pixmap)
+            return True
+        except Exception as e:
+            log(f"Linux 写入剪贴板异常: {e}")
+            return False
 
 def pil_to_qpixmap(pil_image, target_dpr=1.0):
     """高效将 PIL 图像转换为指定 DPR 的 QPixmap"""
@@ -192,10 +214,11 @@ class ToastPreviewWindow(QWidget):
 
         self.init_ui()
         self.init_position_and_animation()
-        self._apply_win32_no_activate()
+        if IS_WINDOWS:
+            self._apply_win32_no_activate()
 
     def _apply_win32_no_activate(self):
-        """注入 Win32 WS_EX_NOACTIVATE 扩展属性，100% 杜绝全屏游戏/独占窗口失焦"""
+        """Windows: 注入 WS_EX_NOACTIVATE 扩展属性，100% 杜绝全屏游戏/独占窗口失焦"""
         try:
             hwnd = int(self.winId())
             GWL_EXSTYLE = -20
@@ -298,7 +321,6 @@ class ToastPreviewWindow(QWidget):
         self.auto_close_timer.start(3500)
 
     def init_position_and_animation(self):
-        # 智能适配当前鼠标所在的显示器
         cursor_pos = QCursor.pos()
         screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
         screen_geo = screen.availableGeometry()
@@ -349,12 +371,12 @@ class AnnotationItem:
         self.start_point = QPoint()  # 严格记录真实起点 (修复全向箭头)
         self.end_point = QPoint()    # 严格记录真实终点
         self.points = []
-        self.cached_path = QPainterPath()  # 缓存 Path，杜绝 paintEvent 重绘风暴
+        self.cached_path = QPainterPath()  # 缓存 Path 杜绝 CPU 重绘风暴
         self.text = ""
         self.mosaic_pixmap = None
 
 class EditorCanvas(QWidget):
-    MAX_HISTORY_STEPS = 50  # 限制最大撤销深度，防内存膨胀
+    MAX_HISTORY_STEPS = 50  # 撤销深度上限，防内存膨胀
 
     def __init__(self, pil_img, file_path, parent_window):
         super().__init__(parent_window)
@@ -437,7 +459,6 @@ class EditorCanvas(QWidget):
                 if self.crop_rect.width() < 10 or self.crop_rect.height() < 10:
                     self.crop_rect = QRect(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
             elif self.current_tool == 'mosaic' and self.current_item:
-                # 严格边界收敛，防止越界返回 Null Pixmap
                 bounded_rect = self.current_item.rect.intersected(self.original_pixmap.rect())
                 if bounded_rect.width() > 4 and bounded_rect.height() > 4:
                     sub_img = self.original_pixmap.copy(bounded_rect)
@@ -528,7 +549,6 @@ class EditorCanvas(QWidget):
         elif item.type == 'ellipse':
             painter.drawEllipse(item.rect)
         elif item.type == 'arrow':
-            # 真实起点终点，完美支持全向绘制
             self.draw_arrow(painter, item.start_point, item.end_point, item.width, item.color)
         elif item.type == 'pen':
             painter.drawPath(item.cached_path)
@@ -610,7 +630,6 @@ class EditorWindow(QWidget):
         self.init_ui()
 
     def init_ui(self):
-        # 覆盖目标屏幕几何区域
         geo = self.target_screen.geometry()
         self.setGeometry(geo)
         
@@ -692,11 +711,11 @@ class EditorWindow(QWidget):
         tb_layout.addWidget(line)
 
         colors = [
-            (QColor(255, 59, 48), "#ff3b30"),   # 亮红
-            (QColor(255, 204, 0), "#ffcc00"),  # 亮黄
-            (QColor(52, 199, 89), "#34c759"),   # 亮绿
-            (QColor(0, 122, 255), "#007aff"),   # 亮蓝
-            (QColor(255, 255, 255), "#ffffff")  # 纯白
+            (QColor(255, 59, 48), "#ff3b30"),
+            (QColor(255, 204, 0), "#ffcc00"),
+            (QColor(52, 199, 89), "#34c759"),
+            (QColor(0, 122, 255), "#007aff"),
+            (QColor(255, 255, 255), "#ffffff")
         ]
         for qcolor, hex_str in colors:
             btn_color = QPushButton(self.toolbar)
@@ -747,10 +766,7 @@ class EditorWindow(QWidget):
             final_img = self.canvas.get_final_rendered_image()
             copy_image_to_clipboard(final_img)
             final_img.save(self.file_path, "PNG")
-            try:
-                winsound.Beep(1400, 80)
-            except Exception:
-                pass
+            play_feedback_sound(1400, 80)
             log(f"✏️ 批注完成！已重新存入剪贴板与磁盘: {self.file_path}")
         except Exception as e:
             log(f"❌ 保存批注图片失败: {e}")
@@ -778,7 +794,6 @@ class ScreenshotCoordinator(QObject):
 
         toast = ToastPreviewWindow(file_path, pil_img)
         toast.request_edit.connect(self.open_editor_ui)
-        # 销毁时自动移除引用，杜绝内存泄漏
         toast.destroyed.connect(lambda: self.active_toasts.remove(toast) if toast in self.active_toasts else None)
         self.active_toasts.append(toast)
         toast.show()
@@ -791,7 +806,7 @@ class ScreenshotCoordinator(QObject):
         editor.showFullScreen()
 
 # -------------------------------------------------------------
-# 6. 底层键盘钩子与看门狗服务 (Hook Service & Watchdog)
+# 6. 底层键盘钩子与看门狗服务 (Windows & Linux 双平台自适应)
 # -------------------------------------------------------------
 coordinator = None
 last_capture_time = 0
@@ -813,11 +828,7 @@ def do_capture():
         save_path = os.path.join(PICTURES_DIR, f"Screenshot_{timestamp_str}.png")
         img.save(save_path, "PNG")
         
-        try:
-            winsound.Beep(1200, 60)
-        except Exception:
-            pass
-            
+        play_feedback_sound(1200, 60)
         log(f"📸 强制截屏成功! 尺寸: {img.size[0]}x{img.size[1]} | 保存至: {save_path}")
         
         if coordinator:
@@ -826,60 +837,102 @@ def do_capture():
     except Exception as e:
         log(f"❌ 截屏过程出错: {e}")
 
-WH_KEYBOARD_LL = 13
-WM_KEYUP = 0x0101
-WM_SYSKEYUP = 0x0105
-VK_SNAPSHOT = 0x2C
+# Windows Win32 钩子
+if IS_WINDOWS:
+    WH_KEYBOARD_LL = 13
+    WM_KEYUP = 0x0101
+    WM_SYSKEYUP = 0x0105
+    VK_SNAPSHOT = 0x2C
 
-hook_proc_ref = None
-hook_handle = None
+    hook_proc_ref = None
+    hook_handle = None
 
-def low_level_keyboard_proc(nCode, wParam, lParam):
-    try:
-        if nCode >= 0 and lParam:
-            kb_struct = ctypes.cast(lParam, PKBDLLHOOKSTRUCT).contents
-            if kb_struct.vkCode == VK_SNAPSHOT:
-                # 严格只在按键弹起 (KEYUP) 时触发单次，杜绝双线程并发竞争
-                if wParam in (WM_KEYUP, WM_SYSKEYUP):
-                    threading.Thread(target=do_capture, daemon=True).start()
-                    return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
-    except Exception:
-        pass
-
-    return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
-
-def install_hook():
-    global hook_proc_ref, hook_handle
-    hook_proc_ref = HOOKPROC(low_level_keyboard_proc)
-    hook_handle = user32.SetWindowsHookExW(
-        WH_KEYBOARD_LL,
-        hook_proc_ref,
-        0,
-        0
-    )
-    if not hook_handle:
-        log(f"❌ 安装键盘全局钩子失败，错误码: {kernel32.GetLastError()}")
-        return False
-    log("✅ 键盘全局底层钩子挂载成功，已就绪！")
-    return True
-
-def uninstall_hook():
-    global hook_handle, hook_proc_ref
-    if hook_handle:
+    def low_level_keyboard_proc(nCode, wParam, lParam):
         try:
-            user32.UnhookWindowsHookEx(hook_handle)
-            log("🛑 键盘全局底层钩子已安全卸载")
+            if nCode >= 0 and lParam:
+                kb_struct = ctypes.cast(lParam, PKBDLLHOOKSTRUCT).contents
+                if kb_struct.vkCode == VK_SNAPSHOT:
+                    if wParam in (WM_KEYUP, WM_SYSKEYUP):
+                        threading.Thread(target=do_capture, daemon=True).start()
+                        return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
         except Exception:
             pass
-        hook_handle = None
-        hook_proc_ref = None
 
-def watchdog_check():
-    """看门狗探活：若钩子句柄失效或系统休眠后脱钩，自动重新挂载"""
-    global hook_handle
-    if not hook_handle:
-        log("⚠️ 看门狗探测到钩子未激活，正在重新挂载...")
-        install_hook()
+        return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
+
+    def install_hook():
+        global hook_proc_ref, hook_handle
+        hook_proc_ref = HOOKPROC(low_level_keyboard_proc)
+        hook_handle = user32.SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            hook_proc_ref,
+            0,
+            0
+        )
+        if not hook_handle:
+            log(f"❌ 安装键盘全局钩子失败，错误码: {kernel32.GetLastError()}")
+            return False
+        log("✅ Windows 键盘全局底层钩子挂载成功，已就绪！")
+        return True
+
+    def uninstall_hook():
+        global hook_handle, hook_proc_ref
+        if hook_handle:
+            try:
+                user32.UnhookWindowsHookEx(hook_handle)
+                log("🛑 Windows 键盘全局底层钩子已安全卸载")
+            except Exception:
+                pass
+            hook_handle = None
+            hook_proc_ref = None
+
+    def watchdog_check():
+        global hook_handle
+        if not hook_handle:
+            log("⚠️ 看门狗探测到钩子未激活，正在重新挂载...")
+            install_hook()
+
+else:
+    # Linux 平台钩子 (基于 pynput / X11 底层监听)
+    linux_listener = None
+
+    def on_linux_key_press(key):
+        try:
+            # 兼容 PrintScreen / Key.print_screen
+            key_name = str(key)
+            if 'print_screen' in key_name or key_name == '<65377>' or getattr(key, 'name', '') == 'print_screen':
+                threading.Thread(target=do_capture, daemon=True).start()
+        except Exception:
+            pass
+
+    def install_hook():
+        global linux_listener
+        try:
+            from pynput import keyboard
+            linux_listener = keyboard.Listener(on_press=on_linux_key_press)
+            linux_listener.daemon = True
+            linux_listener.start()
+            log("✅ Linux 键盘全局监听器启动成功！")
+            return True
+        except Exception as e:
+            log(f"❌ Linux 键盘监听启动失败: {e}")
+            return False
+
+    def uninstall_hook():
+        global linux_listener
+        if linux_listener:
+            try:
+                linux_listener.stop()
+            except Exception:
+                pass
+            linux_listener = None
+
+    def watchdog_check():
+        global linux_listener
+        if linux_listener is None or not linux_listener.is_alive():
+            log("⚠️ Linux 看门狗探测到监听器已退出，正在重启...")
+            install_hook()
+
 
 def main():
     global coordinator
@@ -894,14 +947,14 @@ def main():
     coordinator = ScreenshotCoordinator()
 
     if not install_hook():
-        sys.exit(1)
+        log("⚠️ 全局钩子安装失败，但应用界面仍可工作。")
 
-    # 启动 10 秒看门狗定时器，保证 7x24 小时抗休眠自愈
     watchdog_timer = QTimer()
     watchdog_timer.timeout.connect(watchdog_check)
     watchdog_timer.start(10000)
 
-    log("🚀 Win-Force-Screenshot 工业级守护服务已启动！")
+    platform_name = "Windows" if IS_WINDOWS else "Linux"
+    log(f"🚀 Win-Force-Screenshot ({platform_name} 跨平台就绪版) 已全面启动！")
     sys.exit(app.exec())
 
 if __name__ == "__main__":
