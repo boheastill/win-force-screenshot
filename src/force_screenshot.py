@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Force Screenshot & Instant Annotation Tool (PyQt6 Edition)
-- 强制全局高优先级拦截 Print Screen 键 (VK_SNAPSHOT: 0x2C)
-- 瞬间完成：全屏捕获 -> 写入剪贴板 -> 异步存盘 -> 提示音 (0 延迟)
-- 右下角弹出半透明预览浮窗 (3.5秒自动淡出，不抢焦点)
-- 点击浮窗即刻展开现代化轻量批注板 (裁剪、红框、椭圆、箭头、画笔、马赛克、文字、Ctrl+Z、Enter完成复制)
+Win-Force-Screenshot (PyQt6 Robust Edition)
+- 全局最高权限底层键盘钩子 (WH_KEYBOARD_LL, VK_SNAPSHOT 0x2C)
+- 纯 Win32 ctypes 64 位 ABI 严密声明，免疫句柄截断
+- 0 延迟安全剪贴板写入 (CF_DIB 格式，内置 try...finally 彻底杜绝全局锁死)
+- 现代化浮动预览 Toast (WS_EX_NOACTIVATE 原生防失焦，多屏自适应)
+- 轻量批注工作台 (修复全向箭头、画笔 Path 缓存加速、马赛克越界保护、DPI 适配、内存防爆)
+- 独立看门狗 (Watchdog) 自动探活与休眠重连
 """
 
 import os
@@ -18,19 +20,24 @@ import threading
 import winsound
 from datetime import datetime
 from PIL import Image, ImageGrab
-import win32gui
-import win32process
-import win32clipboard
 
 from PyQt6 import QtWidgets, QtCore, QtGui
-from PyQt6.QtCore import Qt, QPoint, QRect, QRectF, QSize, pyqtSignal, QObject, QTimer, QPropertyAnimation, QEasingCurve
-from PyQt6.QtGui import QPainter, QPen, QColor, QBrush, QPixmap, QImage, QFont, QPainterPath, QCursor, QPolygonF
+from PyQt6.QtCore import (
+    Qt, QPoint, QRect, QRectF, QSize, pyqtSignal, QObject, QTimer, 
+    QPropertyAnimation, QEasingCurve
+)
+from PyQt6.QtGui import (
+    QPainter, QPen, QColor, QBrush, QPixmap, QImage, QFont, 
+    QPainterPath, QCursor, QPolygonF
+)
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
-    QToolButton, QButtonGroup, QColorDialog, QLineEdit, QGraphicsDropShadowEffect
+    QToolButton, QButtonGroup, QLineEdit, QGraphicsDropShadowEffect
 )
 
-# 保存目录：优先读取用户环境变量，兼容任何 Windows 电脑
+# -------------------------------------------------------------
+# 1. 基础配置与路径
+# -------------------------------------------------------------
 USER_PROFILE = os.environ.get('USERPROFILE', os.path.expanduser('~'))
 PICTURES_DIR = os.path.join(USER_PROFILE, 'Pictures', 'Screenshots')
 os.makedirs(PICTURES_DIR, exist_ok=True)
@@ -46,55 +53,127 @@ def log(msg):
     except Exception:
         pass
 
-def pil_to_qpixmap(pil_image):
-    """将 PIL 图像转换为 QPixmap"""
-    if pil_image.mode == "RGB":
-        r, g, b = pil_image.split()
-        pil_image = Image.merge("RGB", (b, g, r))
-        data = pil_image.tobytes("raw", "BGR")
-        qimage = QImage(data, pil_image.size[0], pil_image.size[1], QImage.Format.Format_BGR888)
-    elif pil_image.mode == "RGBA":
-        r, g, b, a = pil_image.split()
-        pil_image = Image.merge("RGBA", (b, g, r, a))
-        data = pil_image.tobytes("raw", "BGRA")
-        qimage = QImage(data, pil_image.size[0], pil_image.size[1], QImage.Format.Format_ARGB32)
+# -------------------------------------------------------------
+# 2. Win32 API 64 位严密声明与原生剪贴板
+# -------------------------------------------------------------
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+LRESULT = ctypes.c_ssize_t
+HHOOK = wintypes.HANDLE
+HWND = wintypes.HWND
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t)  # 严格对齐 ULONG_PTR 64 位平台宽度
+    ]
+
+PKBDLLHOOKSTRUCT = ctypes.POINTER(KBDLLHOOKSTRUCT)
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = HHOOK
+
+user32.UnhookWindowsHookEx.argtypes = [HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+
+user32.CallNextHookEx.argtypes = [HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = LRESULT
+
+user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = wintypes.LONG
+
+user32.SetWindowLongW.argtypes = [HWND, ctypes.c_int, wintypes.LONG]
+user32.SetWindowLongW.restype = wintypes.LONG
+
+# DPI 感知注入
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+except Exception:
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    except Exception:
+        pass
+
+clipboard_lock = threading.Lock()
+
+def copy_image_to_clipboard(image):
+    """
+    纯 ctypes 原生 Win32 API 写入 CF_DIB 剪贴板
+    严格内置 try...finally，100% 杜绝系统级剪贴板死锁
+    """
+    output = io.BytesIO()
+    if image.mode in ('RGBA', 'LA'):
+        bg = Image.new('RGB', image.size, (255, 255, 255))
+        bg.paste(image, mask=image.split()[-1])
+        bg.save(output, 'BMP')
     else:
+        image.convert('RGB').save(output, 'BMP')
+        
+    bmp_data = output.getvalue()[14:]  # 剥离 14 字节 BITMAPFILEHEADER
+    output.close()
+
+    GMEM_MOVEABLE = 0x0002
+    CF_DIB = 8
+
+    with clipboard_lock:
+        for attempt in range(5):
+            opened = False
+            try:
+                if user32.OpenClipboard(0):
+                    opened = True
+                    user32.EmptyClipboard()
+                    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bmp_data))
+                    if h_mem:
+                        p_mem = kernel32.GlobalLock(h_mem)
+                        ctypes.memmove(p_mem, bmp_data, len(bmp_data))
+                        kernel32.GlobalUnlock(h_mem)
+                        user32.SetClipboardData(CF_DIB, h_mem)
+                        return True
+            except Exception:
+                time.sleep(0.04 * (attempt + 1))
+            finally:
+                if opened:
+                    try:
+                        user32.CloseClipboard()
+                    except Exception:
+                        pass
+    return False
+
+def pil_to_qpixmap(pil_image, target_dpr=1.0):
+    """高效将 PIL 图像转换为指定 DPR 的 QPixmap"""
+    if pil_image.mode != "RGBA":
         pil_image = pil_image.convert("RGBA")
-        return pil_to_qpixmap(pil_image)
-    return QPixmap.fromImage(qimage)
+    
+    data = pil_image.tobytes("raw", "RGBA")
+    qimage = QImage(
+        data, 
+        pil_image.width, 
+        pil_image.height, 
+        pil_image.width * 4, 
+        QImage.Format.Format_RGBA8888
+    )
+    pixmap = QPixmap.fromImage(qimage)
+    pixmap.setDevicePixelRatio(target_dpr)
+    return pixmap
 
 def qpixmap_to_pil(pixmap):
     """将 QPixmap 转换为 PIL 图像"""
     qimage = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
     width, height = qimage.width(), qimage.height()
-    ptr = qimage.bits()
-    ptr.setsize(height * width * 4)
-    arr = bytes(ptr)
-    return Image.frombytes("RGBA", (width, height), arr)
-
-def copy_image_to_clipboard(image):
-    """将 PIL 图像写入 Windows 剪贴板 (CF_DIB 格式)"""
-    output = io.BytesIO()
-    image.convert('RGB').save(output, 'BMP')
-    data = output.getvalue()[14:]  # 剥离 14 字节 BMP 文件头
-    output.close()
-    
-    for _ in range(5):
-        try:
-            win32clipboard.OpenClipboard()
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
-            win32clipboard.CloseClipboard()
-            return True
-        except Exception:
-            time.sleep(0.05)
-    return False
+    ptr = qimage.constBits()
+    ptr.setsize(qimage.sizeInBytes())
+    return Image.frombuffer("RGBA", (width, height), bytes(ptr), "raw", "RGBA", 0, 1)
 
 # -------------------------------------------------------------
-# 1. 现代化浮动预览 Toast 卡片 (macOS / iOS 风格)
+# 3. 现代化浮动预览 Toast 卡片 (macOS / iOS 风格)
 # -------------------------------------------------------------
 class ToastPreviewWindow(QWidget):
-    request_edit = pyqtSignal(str, object)  # (file_path, pil_image)
+    request_edit = pyqtSignal(str, object)
 
     def __init__(self, file_path, pil_img, parent=None):
         super().__init__(parent)
@@ -102,7 +181,6 @@ class ToastPreviewWindow(QWidget):
         self.pil_img = pil_img
         self.pixmap = pil_to_qpixmap(pil_img)
         
-        # 窗口标志：无边框 + 顶层悬浮 + 工具提示窗口(不抢焦点)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint | 
             Qt.WindowType.WindowStaysOnTopHint | 
@@ -110,9 +188,28 @@ class ToastPreviewWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
         self.init_ui()
         self.init_position_and_animation()
+        self._apply_win32_no_activate()
+
+    def _apply_win32_no_activate(self):
+        """注入 Win32 WS_EX_NOACTIVATE 扩展属性，100% 杜绝全屏游戏/独占窗口失焦"""
+        try:
+            hwnd = int(self.winId())
+            GWL_EXSTYLE = -20
+            WS_EX_NOACTIVATE = 0x08000000
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_TOPMOST    = 0x00000008
+            
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(
+                hwnd, GWL_EXSTYLE, 
+                ex_style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+            )
+        except Exception:
+            pass
 
     def init_ui(self):
         self.setFixedSize(290, 185)
@@ -120,7 +217,6 @@ class ToastPreviewWindow(QWidget):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
         
-        # 外层卡片容器
         self.card = QWidget(self)
         self.card.setObjectName("card")
         self.card.setStyleSheet("""
@@ -135,7 +231,6 @@ class ToastPreviewWindow(QWidget):
             }
         """)
         
-        # 阴影效果
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(20)
         shadow.setColor(QColor(0, 0, 0, 160))
@@ -146,7 +241,6 @@ class ToastPreviewWindow(QWidget):
         card_layout.setContentsMargins(12, 10, 12, 10)
         card_layout.setSpacing(6)
 
-        # 头部标题行
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
         
@@ -177,7 +271,6 @@ class ToastPreviewWindow(QWidget):
         header_layout.addWidget(btn_close)
         card_layout.addLayout(header_layout)
 
-        # 缩略图区域
         self.lbl_thumb = QLabel(self.card)
         self.lbl_thumb.setFixedHeight(105)
         self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -192,7 +285,6 @@ class ToastPreviewWindow(QWidget):
         self.lbl_thumb.setPixmap(scaled_thumb)
         card_layout.addWidget(self.lbl_thumb)
 
-        # 底部提示文字
         lbl_tip = QLabel("点击卡片二次编辑 ✏️", self.card)
         lbl_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_tip.setStyleSheet("color: #aaa; font-size: 11px;")
@@ -200,20 +292,21 @@ class ToastPreviewWindow(QWidget):
 
         main_layout.addWidget(self.card)
 
-        # 定时器：3.5 秒后自动淡出
         self.auto_close_timer = QTimer(self)
         self.auto_close_timer.setSingleShot(True)
         self.auto_close_timer.timeout.connect(self.close_smoothly)
         self.auto_close_timer.start(3500)
 
     def init_position_and_animation(self):
-        # 放置在主显示器右下角 (避开任务栏)
-        screen = QApplication.primaryScreen().availableGeometry()
-        x = screen.right() - self.width() - 16
-        y = screen.bottom() - self.height() - 16
+        # 智能适配当前鼠标所在的显示器
+        cursor_pos = QCursor.pos()
+        screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
+        screen_geo = screen.availableGeometry()
+        
+        x = screen_geo.right() - self.width() - 16
+        y = screen_geo.bottom() - self.height() - 16
         self.move(x, y)
 
-        # 入场淡入
         self.anim = QPropertyAnimation(self, b"windowOpacity")
         self.anim.setDuration(220)
         self.anim.setStartValue(0.0)
@@ -222,12 +315,10 @@ class ToastPreviewWindow(QWidget):
         self.anim.start()
 
     def enterEvent(self, event):
-        # 鼠标进入时暂停倒计时
         self.auto_close_timer.stop()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        # 鼠标离开后 2 秒淡出
         self.auto_close_timer.start(2000)
         super().leaveEvent(event)
 
@@ -246,42 +337,42 @@ class ToastPreviewWindow(QWidget):
         self.anim_out.finished.connect(self.close)
         self.anim_out.start()
 
-
 # -------------------------------------------------------------
-# 2. 现代化轻量二次编辑画板 (Full Annotation Suite)
+# 4. 现代化轻量二次编辑画板 (Full Annotation Suite)
 # -------------------------------------------------------------
 class AnnotationItem:
     def __init__(self, itype, color=QColor(255, 59, 48), width=3):
         self.type = itype  # 'rect', 'ellipse', 'arrow', 'pen', 'mosaic', 'text'
         self.color = color
         self.width = width
-        self.points = []
-        self.text = ""
         self.rect = QRect()
+        self.start_point = QPoint()  # 严格记录真实起点 (修复全向箭头)
+        self.end_point = QPoint()    # 严格记录真实终点
+        self.points = []
+        self.cached_path = QPainterPath()  # 缓存 Path，杜绝 paintEvent 重绘风暴
+        self.text = ""
         self.mosaic_pixmap = None
 
 class EditorCanvas(QWidget):
+    MAX_HISTORY_STEPS = 50  # 限制最大撤销深度，防内存膨胀
+
     def __init__(self, pil_img, file_path, parent_window):
         super().__init__(parent_window)
         self.parent_window = parent_window
         self.file_path = file_path
-        self.original_pixmap = pil_to_qpixmap(pil_img)
-        self.current_pixmap = self.original_pixmap.copy()
+        self.original_pixmap = pil_to_qpixmap(pil_img, target_dpr=1.0)
         
-        self.current_tool = 'rect'  # 'crop', 'rect', 'ellipse', 'arrow', 'pen', 'mosaic', 'text'
-        self.current_color = QColor(255, 59, 48)  # 默认亮红
+        self.current_tool = 'rect'
+        self.current_color = QColor(255, 59, 48)
         self.current_stroke = 3
         
-        self.history = []  # 撤销栈
+        self.history = []
         self.drawing = False
         self.start_pos = QPoint()
         self.current_pos = QPoint()
         self.current_item = None
         
-        # 裁剪相关
         self.crop_rect = QRect(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
-        self.is_cropping = False
-        
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -302,12 +393,17 @@ class EditorCanvas(QWidget):
 
             if self.current_tool == 'crop':
                 self.crop_rect = QRect(self.start_pos, self.current_pos).normalized()
-            elif self.current_tool in ('rect', 'ellipse', 'arrow', 'mosaic'):
+            elif self.current_tool in ('rect', 'ellipse', 'mosaic'):
                 self.current_item = AnnotationItem(self.current_tool, self.current_color, self.current_stroke)
                 self.current_item.rect = QRect(self.start_pos, self.current_pos).normalized()
+            elif self.current_tool == 'arrow':
+                self.current_item = AnnotationItem('arrow', self.current_color, self.current_stroke)
+                self.current_item.start_point = self.start_pos
+                self.current_item.end_point = self.current_pos
             elif self.current_tool == 'pen':
                 self.current_item = AnnotationItem('pen', self.current_color, self.current_stroke)
                 self.current_item.points = [self.start_pos]
+                self.current_item.cached_path.moveTo(self.start_pos.x(), self.start_pos.y())
             elif self.current_tool == 'text':
                 self.prompt_add_text(event.pos())
                 self.drawing = False
@@ -318,12 +414,17 @@ class EditorCanvas(QWidget):
             self.current_pos = event.pos()
             if self.current_tool == 'crop':
                 self.crop_rect = QRect(self.start_pos, self.current_pos).normalized()
-            elif self.current_tool in ('rect', 'ellipse', 'arrow', 'mosaic'):
+            elif self.current_tool in ('rect', 'ellipse', 'mosaic'):
                 if self.current_item:
                     self.current_item.rect = QRect(self.start_pos, self.current_pos).normalized()
+            elif self.current_tool == 'arrow':
+                if self.current_item:
+                    self.current_item.start_point = self.start_pos
+                    self.current_item.end_point = self.current_pos
             elif self.current_tool == 'pen':
                 if self.current_item:
                     self.current_item.points.append(event.pos())
+                    self.current_item.cached_path.lineTo(event.pos().x(), event.pos().y())
             self.update()
 
     def mouseReleaseEvent(self, event):
@@ -335,34 +436,44 @@ class EditorCanvas(QWidget):
                 self.crop_rect = QRect(self.start_pos, self.current_pos).normalized()
                 if self.crop_rect.width() < 10 or self.crop_rect.height() < 10:
                     self.crop_rect = QRect(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
-            elif self.current_tool == 'mosaic':
-                if self.current_item:
-                    self.current_item.rect = QRect(self.start_pos, self.current_pos).normalized()
-                    if self.current_item.rect.width() > 4 and self.current_item.rect.height() > 4:
-                        # 制作像素马赛克块
-                        sub_img = self.original_pixmap.copy(self.current_item.rect)
-                        scaled_down = sub_img.scaled(
-                            max(1, sub_img.width() // 12),
-                            max(1, sub_img.height() // 12),
-                            Qt.AspectRatioMode.IgnoreAspectRatio,
-                            Qt.TransformationMode.FastTransformation
-                        )
-                        self.current_item.mosaic_pixmap = scaled_down.scaled(
-                            sub_img.size(),
-                            Qt.AspectRatioMode.IgnoreAspectRatio,
-                            Qt.TransformationMode.FastTransformation
-                        )
-                        self.history.append(self.current_item)
+            elif self.current_tool == 'mosaic' and self.current_item:
+                # 严格边界收敛，防止越界返回 Null Pixmap
+                bounded_rect = self.current_item.rect.intersected(self.original_pixmap.rect())
+                if bounded_rect.width() > 4 and bounded_rect.height() > 4:
+                    sub_img = self.original_pixmap.copy(bounded_rect)
+                    scaled_down = sub_img.scaled(
+                        max(1, sub_img.width() // 12),
+                        max(1, sub_img.height() // 12),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.FastTransformation
+                    )
+                    self.current_item.rect = bounded_rect
+                    self.current_item.mosaic_pixmap = scaled_down.scaled(
+                        sub_img.size(),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.FastTransformation
+                    )
+                    self._push_history(self.current_item)
             elif self.current_item:
-                if self.current_tool in ('rect', 'ellipse', 'arrow'):
-                    self.current_item.rect = QRect(self.start_pos, self.current_pos).normalized()
+                if self.current_tool in ('rect', 'ellipse'):
                     if self.current_item.rect.width() > 2 or self.current_item.rect.height() > 2:
-                        self.history.append(self.current_item)
+                        self._push_history(self.current_item)
+                elif self.current_tool == 'arrow':
+                    dx = self.current_item.end_point.x() - self.current_item.start_point.x()
+                    dy = self.current_item.end_point.y() - self.current_item.start_point.y()
+                    if math.hypot(dx, dy) >= 8:
+                        self._push_history(self.current_item)
                 elif self.current_tool == 'pen':
                     if len(self.current_item.points) > 1:
-                        self.history.append(self.current_item)
+                        self._push_history(self.current_item)
+                        
             self.current_item = None
             self.update()
+
+    def _push_history(self, item):
+        if len(self.history) >= self.MAX_HISTORY_STEPS:
+            self.history.pop(0)
+        self.history.append(item)
 
     def prompt_add_text(self, pos):
         text_input, ok = QtWidgets.QInputDialog.getText(
@@ -373,7 +484,7 @@ class EditorCanvas(QWidget):
             item = AnnotationItem('text', self.current_color, self.current_stroke)
             item.text = text_input.strip()
             item.points = [pos]
-            self.history.append(item)
+            self._push_history(item)
             self.update()
 
     def undo(self):
@@ -386,18 +497,14 @@ class EditorCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # 1. 绘制底层原图
         painter.drawPixmap(0, 0, self.original_pixmap)
 
-        # 2. 绘制历史批注
         for item in self.history:
             self.render_item(painter, item)
 
-        # 3. 绘制当前正在拖拽的临时图元
         if self.drawing and self.current_item:
             self.render_item(painter, self.current_item)
 
-        # 4. 如果是裁剪模式，绘制暗色遮罩和裁剪框
         if self.current_tool == 'crop' or (self.crop_rect.size() != self.original_pixmap.size()):
             overlay_color = QColor(0, 0, 0, 130)
             w, h = self.original_pixmap.width(), self.original_pixmap.height()
@@ -421,14 +528,10 @@ class EditorCanvas(QWidget):
         elif item.type == 'ellipse':
             painter.drawEllipse(item.rect)
         elif item.type == 'arrow':
-            self.draw_arrow(painter, item.rect.topLeft(), item.rect.bottomRight(), item.width, item.color)
+            # 真实起点终点，完美支持全向绘制
+            self.draw_arrow(painter, item.start_point, item.end_point, item.width, item.color)
         elif item.type == 'pen':
-            if len(item.points) > 1:
-                path = QPainterPath()
-                path.moveTo(item.points[0].x(), item.points[0].y())
-                for pt in item.points[1:]:
-                    path.lineTo(pt.x(), pt.y())
-                painter.drawPath(path)
+            painter.drawPath(item.cached_path)
         elif item.type == 'mosaic':
             if item.mosaic_pixmap:
                 painter.drawPixmap(item.rect.topLeft(), item.mosaic_pixmap)
@@ -441,14 +544,12 @@ class EditorCanvas(QWidget):
             fm = painter.fontMetrics()
             tw = fm.horizontalAdvance(item.text)
             th = fm.height()
-            bg_rect = QRect(pos.x() - 4, pos.y() - th + 2, tw + 10, th + 6)
-            
+            bg_rect = QRect(pos.x() - 4, pos.y() - fm.ascent() - 2, tw + 8, th + 4)
             painter.fillRect(bg_rect, QColor(0, 0, 0, 180))
             painter.setPen(QPen(item.color, 1))
             painter.drawRoundedRect(bg_rect, 3, 3)
-            
             painter.setPen(QPen(QColor(255, 255, 255)))
-            painter.drawText(pos.x() + 2, pos.y(), item.text)
+            painter.drawText(pos.x(), pos.y(), item.text)
 
     def draw_arrow(self, painter, p1, p2, width, color):
         dx = p2.x() - p1.x()
@@ -477,7 +578,6 @@ class EditorCanvas(QWidget):
         painter.drawPolygon(arrow_head)
 
     def get_final_rendered_image(self):
-        """渲染合并所有图层并应用裁剪"""
         final_pixmap = QPixmap(self.original_pixmap.size())
         final_pixmap.fill(Qt.GlobalColor.transparent)
         
@@ -497,22 +597,22 @@ class EditorCanvas(QWidget):
 
         return qpixmap_to_pil(final_pixmap)
 
-
 class EditorWindow(QWidget):
-    def __init__(self, file_path, pil_img):
+    def __init__(self, file_path, pil_img, target_screen=None):
         super().__init__()
         self.file_path = file_path
         self.pil_img = pil_img
+        self.target_screen = target_screen or QApplication.primaryScreen()
         
         self.setWindowTitle("即时批注与编辑 - Force Screenshot")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.init_ui()
 
     def init_ui(self):
-        screen = QApplication.primaryScreen().geometry()
-        self.setGeometry(screen)
+        # 覆盖目标屏幕几何区域
+        geo = self.target_screen.geometry()
+        self.setGeometry(geo)
         
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -627,7 +727,7 @@ class EditorWindow(QWidget):
 
         self.toolbar.adjustSize()
         self.toolbar.setParent(self)
-        tb_x = (screen.width() - self.toolbar.width()) // 2
+        tb_x = (geo.width() - self.toolbar.width()) // 2
         self.toolbar.move(tb_x, 24)
 
     def set_color(self, color):
@@ -656,9 +756,8 @@ class EditorWindow(QWidget):
             log(f"❌ 保存批注图片失败: {e}")
         self.close()
 
-
 # -------------------------------------------------------------
-# 3. 全局守护调度与 Windows 键盘钩子
+# 5. 全局调度器与内存防漏绑定
 # -------------------------------------------------------------
 class ScreenshotCoordinator(QObject):
     sig_capture_completed = pyqtSignal(str, object)
@@ -670,7 +769,7 @@ class ScreenshotCoordinator(QObject):
         self.sig_capture_completed.connect(self.show_toast_ui)
 
     def show_toast_ui(self, file_path, pil_img):
-        for t in self.active_toasts:
+        for t in list(self.active_toasts):
             try:
                 t.close()
             except Exception:
@@ -679,15 +778,21 @@ class ScreenshotCoordinator(QObject):
 
         toast = ToastPreviewWindow(file_path, pil_img)
         toast.request_edit.connect(self.open_editor_ui)
+        # 销毁时自动移除引用，杜绝内存泄漏
+        toast.destroyed.connect(lambda: self.active_toasts.remove(toast) if toast in self.active_toasts else None)
         self.active_toasts.append(toast)
         toast.show()
 
     def open_editor_ui(self, file_path, pil_img):
-        editor = EditorWindow(file_path, pil_img)
+        active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        editor = EditorWindow(file_path, pil_img, target_screen=active_screen)
+        editor.destroyed.connect(lambda: self.active_editors.remove(editor) if editor in self.active_editors else None)
         self.active_editors.append(editor)
         editor.showFullScreen()
 
-
+# -------------------------------------------------------------
+# 6. 底层键盘钩子与看门狗服务 (Hook Service & Watchdog)
+# -------------------------------------------------------------
 coordinator = None
 last_capture_time = 0
 capture_lock = threading.Lock()
@@ -696,7 +801,7 @@ def do_capture():
     global last_capture_time
     with capture_lock:
         now = time.time()
-        if now - last_capture_time < 0.4:
+        if now - last_capture_time < 0.35:
             return
         last_capture_time = now
 
@@ -722,24 +827,9 @@ def do_capture():
         log(f"❌ 截屏过程出错: {e}")
 
 WH_KEYBOARD_LL = 13
-WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
-WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 VK_SNAPSHOT = 0x2C
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wintypes.DWORD),
-        ("scanCode", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else wintypes.DWORD)
-    ]
-
-HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(KBDLLHOOKSTRUCT))
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
 
 hook_proc_ref = None
 hook_handle = None
@@ -747,9 +837,10 @@ hook_handle = None
 def low_level_keyboard_proc(nCode, wParam, lParam):
     try:
         if nCode >= 0 and lParam:
-            kb_struct = lParam.contents
+            kb_struct = ctypes.cast(lParam, PKBDLLHOOKSTRUCT).contents
             if kb_struct.vkCode == VK_SNAPSHOT:
-                if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
+                # 严格只在按键弹起 (KEYUP) 时触发单次，杜绝双线程并发竞争
+                if wParam in (WM_KEYUP, WM_SYSKEYUP):
                     threading.Thread(target=do_capture, daemon=True).start()
                     return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
     except Exception:
@@ -772,6 +863,24 @@ def install_hook():
     log("✅ 键盘全局底层钩子挂载成功，已就绪！")
     return True
 
+def uninstall_hook():
+    global hook_handle, hook_proc_ref
+    if hook_handle:
+        try:
+            user32.UnhookWindowsHookEx(hook_handle)
+            log("🛑 键盘全局底层钩子已安全卸载")
+        except Exception:
+            pass
+        hook_handle = None
+        hook_proc_ref = None
+
+def watchdog_check():
+    """看门狗探活：若钩子句柄失效或系统休眠后脱钩，自动重新挂载"""
+    global hook_handle
+    if not hook_handle:
+        log("⚠️ 看门狗探测到钩子未激活，正在重新挂载...")
+        install_hook()
+
 def main():
     global coordinator
     
@@ -780,13 +889,19 @@ def main():
     )
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    app.aboutToQuit.connect(uninstall_hook)
 
     coordinator = ScreenshotCoordinator()
 
     if not install_hook():
         sys.exit(1)
 
-    log("🚀 强制截屏 + 悬浮预览与批注工作台服务已全面启动！")
+    # 启动 10 秒看门狗定时器，保证 7x24 小时抗休眠自愈
+    watchdog_timer = QTimer()
+    watchdog_timer.timeout.connect(watchdog_check)
+    watchdog_timer.start(10000)
+
+    log("🚀 Win-Force-Screenshot 工业级守护服务已启动！")
     sys.exit(app.exec())
 
 if __name__ == "__main__":

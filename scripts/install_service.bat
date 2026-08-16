@@ -1,61 +1,140 @@
 @echo off
 chcp 65001 >nul
+setlocal EnableDelayedExpansion
 title Win-Force-Screenshot 服务安装程序 (管理员)
 
-:: 检查是否具备管理员权限，若无则自动弹出 UAC 提权
+:: 1. 检查管理员权限并安全提权
 net session >nul 2>&1
 if %errorlevel% neq 0 (
-    echo 正在请求管理员权限以穿透高权限窗口...
-    powershell -NoProfile -Command "Start-Process cmd -ArgumentList '/c \"\"%~f0\"\"' -Verb RunAs"
+    echo [提示] 正在请求管理员权限以穿透 UIPI 高权限窗口...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+        "try { Start-Process cmd -ArgumentList '/c \"\"%~f0\"\"' -Verb RunAs } catch { exit 100 }"
+    if %errorlevel% equ 100 (
+        echo.
+        echo ❌ 用户取消了管理员授权，安装已中止。
+        echo    请右键本脚本选择【以管理员身份运行】。
+        echo.
+        pause
+    )
     exit /b
 )
 
-set "ROOT_DIR=%~dp0.."
+:: 2. 解析规范化的绝对路径 (去除 \..)
+for %%I in ("%~dp0..") do set "ROOT_DIR=%%~fI"
+set "SRC_FILE=%ROOT_DIR%\src\force_screenshot.py"
+set "REQ_FILE=%ROOT_DIR%\requirements.txt"
+
 pushd "%ROOT_DIR%"
 
 echo ========================================================
 echo   Win-Force-Screenshot 全局强制截屏服务 - 一键安装
 echo ========================================================
+echo.
 
-:: 1. 检查 Python 环境
-where pythonw >nul 2>&1
-if %errorlevel% neq 0 (
-    echo ❌ 未检测到 pythonw，请确保已安装 Python 并勾选了 Add to PATH。
+:: 3. 智能探测 Python / pythonw 环境 (支持 venv, conda, 官方安装包, py 启动器)
+set "PYTHON_EXE="
+set "PYTHONW_EXE="
+
+if defined VIRTUAL_ENV (
+    if exist "%VIRTUAL_ENV%\Scripts\pythonw.exe" (
+        set "PYTHONW_EXE=%VIRTUAL_ENV%\Scripts\pythonw.exe"
+        set "PYTHON_EXE=%VIRTUAL_ENV%\Scripts\python.exe"
+    )
+)
+
+if not defined PYTHONW_EXE (
+    for /f "delims=" %%I in ('where pythonw 2^>nul') do (
+        set "CHECK_PATH=%%~fI"
+        echo !CHECK_PATH! | findstr /I "WindowsApps" >nul
+        if errorlevel 1 (
+            if not defined PYTHONW_EXE set "PYTHONW_EXE=!CHECK_PATH!"
+        )
+    )
+)
+
+if not defined PYTHON_EXE (
+    for /f "delims=" %%I in ('where python 2^>nul') do (
+        set "CHECK_PATH=%%~fI"
+        echo !CHECK_PATH! | findstr /I "WindowsApps" >nul
+        if errorlevel 1 (
+            if not defined PYTHON_EXE (
+                set "PYTHON_EXE=!CHECK_PATH!"
+                for %%D in ("!CHECK_PATH!\..") do (
+                    if exist "%%~fD\pythonw.exe" set "PYTHONW_EXE=%%~fD\pythonw.exe"
+                )
+            )
+        )
+    )
+)
+
+if not defined PYTHONW_EXE (
+    for /f "delims=" %%I in ('py -c "import sys, os; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))" 2^>nul') do (
+        if exist "%%I" (
+            set "PYTHONW_EXE=%%I"
+            set "PYTHON_EXE=%%~dpIpython.exe"
+        )
+    )
+)
+
+if not defined PYTHONW_EXE (
+    echo ❌ 未能找到可用的标准 Python 环境！
+    echo    请安装官方 Python (https://www.python.org/) 并勾选【Add python.exe to PATH】。
+    echo    注：暂不支持 Microsoft Store 版本的沙盒隔离 Python。
+    echo.
+    popd
     pause
     exit /b 1
 )
 
-for /f "delims=" %%I in ('where pythonw') do set "PYTHONW_PATH=%%I" & goto :found_pythonw
-:found_pythonw
+if not defined PYTHON_EXE (
+    for %%D in ("%PYTHONW_EXE%\..") do set "PYTHON_EXE=%%~fD\python.exe"
+)
 
-echo [1/3] 检测到 Python 路径: %PYTHONW_PATH%
+echo [1/3] 锁定 Python 运行核心: 
+echo       后台运行: %PYTHONW_EXE%
+echo       包管理器: %PYTHON_EXE%
+echo.
 
-:: 2. 安装依赖库
-echo [2/3] 检查并安装 Python 依赖库 (PyQt6, Pillow, pywin32)...
-python -m pip install -r "%ROOT_DIR%\requirements.txt" >nul 2>&1
+:: 4. 安装依赖库并展示有效反馈
+echo [2/3] 检查并同步 Python 依赖环境 (PyQt6, Pillow)...
+"%PYTHON_EXE%" -m pip install -r "%REQ_FILE%" --disable-pip-version-check
+if %errorlevel% neq 0 (
+    echo.
+    echo ❌ 依赖安装失败，请检查网络输出或代理设置。
+    popd
+    pause
+    exit /b 1
+)
 
-:: 3. 注册系统计划任务
-echo [3/3] 注册 Windows 计划任务 (最高管理员权限开机自启)...
-schtasks /End /TN "ForceScreenshotService" >nul 2>&1
-schtasks /Delete /TN "ForceScreenshotService" /F >nul 2>&1
-wmic process where "commandline like '%%force_screenshot.py%%'" call terminate >nul 2>&1
+:: 5. 清理旧实例 (使用 PowerShell 替代已废弃的 WMIC)
+echo.
+echo [3/3] 注册 Windows 计划任务 (最高管理员特权开机自启)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*force_screenshot.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
-schtasks /Create /TN "ForceScreenshotService" /TR "\"%PYTHONW_PATH%\" \"%ROOT_DIR%\src\force_screenshot.py\"" /SC ONLOGON /RL HIGHEST /F >nul 2>&1
+:: 6. 通过 PowerShell 注册强健计划任务 (解决电池断电、72小时超时与引号转义)
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$action = New-ScheduledTaskAction -Execute '%PYTHONW_EXE%' -Argument '\"%SRC_FILE%\"' -WorkingDirectory '%ROOT_DIR%';" ^
+    "$trigger = New-ScheduledTaskTrigger -AtLogOn;" ^
+    "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest;" ^
+    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1);" ^
+    "$task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings;" ^
+    "Register-ScheduledTask -TaskName 'ForceScreenshotService' -InputObject $task -Force | Out-Null"
 
 if %errorlevel% equ 0 (
     echo.
-    echo ✅ 计划任务注册成功！已固化为最高权限自启。
+    echo ✅ 计划任务注册成功！(已解除笔记本电池限制与超时锁定)
     echo 正在启动服务...
-    schtasks /Run /TN "ForceScreenshotService" >nul 2>&1
+    powershell -NoProfile -Command "Start-ScheduledTask -TaskName 'ForceScreenshotService'" >nul 2>&1
     echo.
     echo 🚀 服务已在后台成功启动！
-    echo.
-    echo 👉 使用方法：随时按下键盘右上角的【Print Screen】键即可截屏！
+    echo 👉 使用方法：随时按下键盘右上角的【Print Screen】键即可极速截屏！
 ) else (
-    echo ❌ 计划任务注册失败，请检查系统安全策略。
+    echo.
+    echo ❌ 计划任务注册失败，请检查系统组策略与安全防护软件。
 )
 
 popd
 echo.
-echo 按任意键退出安装程序...
+echo 按任意键退出安装向导...
 pause >nul
