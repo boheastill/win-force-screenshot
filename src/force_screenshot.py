@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Universal Force Screenshot & Instant Annotation Suite
-支持平台：Windows 10/11 & Linux (X11 / Wayland)
-- 强制全局高优先级拦截 Print Screen (Windows: 64-bit WH_KEYBOARD_LL; Linux: Universal Key Listener)
-- 0 延迟安全剪贴板写入 (Windows: CF_DIB; Linux: QClipboard/xclip/wl-copy)
+Universal Force Screenshot & Instant Annotation Suite (Product Edition)
+- 全局最高权限底层键盘钩子 (Windows: 64-bit WH_KEYBOARD_LL; Linux: Universal Key Listener)
+- 独占拦截 / 兼容放行可配置 (默认非破坏性放行，可一键切换为独占接管)
+- 0 延迟安全剪贴板写入 (Windows: CF_DIB; Linux: QClipboard)
 - 现代化浮动预览 Toast (Windows: WS_EX_NOACTIVATE; Linux: Frameless ToolWindow)
-- 全功能轻量批注工作台 (裁剪、360°箭头、高亮几何、马赛克隐私、文字气泡、Path缓存、DPI自适应、内存防爆)
-- 独立看门狗 (Watchdog) 自动探活与休眠重连
+- 轻量批注工作台 (裁剪、360°全向箭头、矩形、椭圆、画笔Path缓存、马赛克隐私、文字气泡、撤销栈)
+- 系统托盘驻留与交互菜单 (System Tray Icon)
+- 本地配置持久化 (config.json)
 """
 
 import os
 import sys
 import io
+import json
 import time
 import math
 import threading
@@ -25,28 +27,51 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QPainter, QPen, QColor, QBrush, QPixmap, QImage, QFont, 
-    QPainterPath, QCursor, QPolygonF
+    QPainterPath, QCursor, QPolygonF, QIcon, QAction
 )
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
-    QToolButton, QButtonGroup, QLineEdit, QGraphicsDropShadowEffect
+    QToolButton, QButtonGroup, QLineEdit, QGraphicsDropShadowEffect,
+    QSystemTrayIcon, QMenu
 )
 
 IS_WINDOWS = sys.platform == 'win32'
 IS_LINUX = sys.platform.startswith('linux')
 
 # -------------------------------------------------------------
-# 1. 基础配置与跨平台路径
+# 1. 基础配置与持久化
 # -------------------------------------------------------------
-if IS_WINDOWS:
-    USER_HOME = os.environ.get('USERPROFILE', os.path.expanduser('~'))
-    PICTURES_DIR = os.path.join(USER_HOME, 'Pictures', 'Screenshots')
-else:
-    USER_HOME = os.path.expanduser('~')
-    PICTURES_DIR = os.path.join(USER_HOME, 'Pictures', 'Screenshots')
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(APP_DIR, 'config.json')
+LOG_FILE = os.path.join(APP_DIR, 'force_screenshot.log')
 
+DEFAULT_CONFIG = {
+    "exclusive_swallow_key": False,  # 是否独占拦截 (True: 吃掉按键不传递给其他程序; False: 兼容共存)
+    "play_sound": True,              # 是否播放提示音
+    "toast_duration_ms": 3500,       # 悬浮预览停留毫秒数
+    "pictures_dir": os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Pictures', 'Screenshots')
+}
+
+def load_config():
+    cfg = DEFAULT_CONFIG.copy()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    return cfg
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+CURRENT_CONFIG = load_config()
+PICTURES_DIR = CURRENT_CONFIG["pictures_dir"]
 os.makedirs(PICTURES_DIR, exist_ok=True)
-LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'force_screenshot.log')
 
 def log(msg):
     time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -59,7 +84,8 @@ def log(msg):
         pass
 
 def play_feedback_sound(freq=1200, duration_ms=60):
-    """跨平台声音反馈"""
+    if not CURRENT_CONFIG.get("play_sound", True):
+        return
     if IS_WINDOWS:
         try:
             import winsound
@@ -67,7 +93,6 @@ def play_feedback_sound(freq=1200, duration_ms=60):
         except Exception:
             pass
     else:
-        # Linux 下通过 QAudio 或终端蜂鸣
         QApplication.beep()
 
 # -------------------------------------------------------------
@@ -117,7 +142,6 @@ if IS_WINDOWS:
 clipboard_lock = threading.Lock()
 
 def copy_image_to_clipboard(image):
-    """跨平台通用高兼容性剪贴板写入"""
     if IS_WINDOWS:
         output = io.BytesIO()
         if image.mode in ('RGBA', 'LA'):
@@ -127,7 +151,7 @@ def copy_image_to_clipboard(image):
         else:
             image.convert('RGB').save(output, 'BMP')
             
-        bmp_data = output.getvalue()[14:]  # 剥离 14 字节 BITMAPFILEHEADER
+        bmp_data = output.getvalue()[14:]
         output.close()
 
         GMEM_MOVEABLE = 0x0002
@@ -157,7 +181,6 @@ def copy_image_to_clipboard(image):
                             pass
         return False
     else:
-        # Linux: 结合 Qt 剪贴板与 wl-copy / xclip
         try:
             pixmap = pil_to_qpixmap(image)
             QApplication.clipboard().setPixmap(pixmap)
@@ -167,10 +190,8 @@ def copy_image_to_clipboard(image):
             return False
 
 def pil_to_qpixmap(pil_image, target_dpr=1.0):
-    """高效将 PIL 图像转换为指定 DPR 的 QPixmap"""
     if pil_image.mode != "RGBA":
         pil_image = pil_image.convert("RGBA")
-    
     data = pil_image.tobytes("raw", "RGBA")
     qimage = QImage(
         data, 
@@ -184,12 +205,35 @@ def pil_to_qpixmap(pil_image, target_dpr=1.0):
     return pixmap
 
 def qpixmap_to_pil(pixmap):
-    """将 QPixmap 转换为 PIL 图像"""
     qimage = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
     width, height = qimage.width(), qimage.height()
     ptr = qimage.constBits()
     ptr.setsize(qimage.sizeInBytes())
     return Image.frombuffer("RGBA", (width, height), bytes(ptr), "raw", "RGBA", 0, 1)
+
+def create_app_icon():
+    """动态生成精致的相机托盘图标"""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    
+    # 渐变主体
+    painter.setBrush(QBrush(QColor(0, 122, 255)))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawRoundedRect(2, 6, 28, 22, 6, 6)
+    
+    # 镜头圈
+    painter.setBrush(QBrush(QColor(255, 255, 255)))
+    painter.drawEllipse(10, 11, 12, 12)
+    painter.setBrush(QBrush(QColor(0, 122, 255)))
+    painter.drawEllipse(13, 14, 6, 6)
+    
+    # 顶部小突起
+    painter.setBrush(QBrush(QColor(0, 100, 220)))
+    painter.drawRoundedRect(7, 3, 8, 4, 2, 2)
+    painter.end()
+    return QIcon(pixmap)
 
 # -------------------------------------------------------------
 # 3. 现代化浮动预览 Toast 卡片 (macOS / iOS 风格)
@@ -218,7 +262,6 @@ class ToastPreviewWindow(QWidget):
             self._apply_win32_no_activate()
 
     def _apply_win32_no_activate(self):
-        """Windows: 注入 WS_EX_NOACTIVATE 扩展属性，100% 杜绝全屏游戏/独占窗口失焦"""
         try:
             hwnd = int(self.winId())
             GWL_EXSTYLE = -20
@@ -315,10 +358,11 @@ class ToastPreviewWindow(QWidget):
 
         main_layout.addWidget(self.card)
 
+        duration = CURRENT_CONFIG.get("toast_duration_ms", 3500)
         self.auto_close_timer = QTimer(self)
         self.auto_close_timer.setSingleShot(True)
         self.auto_close_timer.timeout.connect(self.close_smoothly)
-        self.auto_close_timer.start(3500)
+        self.auto_close_timer.start(duration)
 
     def init_position_and_animation(self):
         cursor_pos = QCursor.pos()
@@ -364,19 +408,19 @@ class ToastPreviewWindow(QWidget):
 # -------------------------------------------------------------
 class AnnotationItem:
     def __init__(self, itype, color=QColor(255, 59, 48), width=3):
-        self.type = itype  # 'rect', 'ellipse', 'arrow', 'pen', 'mosaic', 'text'
+        self.type = itype
         self.color = color
         self.width = width
         self.rect = QRect()
-        self.start_point = QPoint()  # 严格记录真实起点 (修复全向箭头)
-        self.end_point = QPoint()    # 严格记录真实终点
+        self.start_point = QPoint()
+        self.end_point = QPoint()
         self.points = []
-        self.cached_path = QPainterPath()  # 缓存 Path 杜绝 CPU 重绘风暴
+        self.cached_path = QPainterPath()
         self.text = ""
         self.mosaic_pixmap = None
 
 class EditorCanvas(QWidget):
-    MAX_HISTORY_STEPS = 50  # 撤销深度上限，防内存膨胀
+    MAX_HISTORY_STEPS = 50
 
     def __init__(self, pil_img, file_path, parent_window):
         super().__init__(parent_window)
@@ -773,16 +817,95 @@ class EditorWindow(QWidget):
         self.close()
 
 # -------------------------------------------------------------
-# 5. 全局调度器与内存防漏绑定
+# 5. 全局调度器与系统托盘 (System Tray & Coordinator)
 # -------------------------------------------------------------
 class ScreenshotCoordinator(QObject):
     sig_capture_completed = pyqtSignal(str, object)
 
-    def __init__(self):
+    def __init__(self, app):
         super().__init__()
+        self.app = app
         self.active_toasts = []
         self.active_editors = []
         self.sig_capture_completed.connect(self.show_toast_ui)
+        self.init_tray_icon()
+
+    def init_tray_icon(self):
+        self.tray = QSystemTrayIcon(create_app_icon(), self.app)
+        self.tray.setToolTip("Win-Force-Screenshot (全局强制截屏与智能批注)")
+
+        menu = QMenu()
+        menu.setStyleSheet("""
+            QMenu {
+                background: #222;
+                color: #eee;
+                border: 1px solid #444;
+                border-radius: 8px;
+                padding: 5px;
+            }
+            QMenu::item {
+                padding: 6px 20px;
+                border-radius: 4px;
+            }
+            QMenu::item:selected {
+                background: #007aff;
+                color: #fff;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #333;
+                margin: 4px 8px;
+            }
+        """)
+
+        act_capture = QAction("📸 立即截屏 (Print Screen)", menu)
+        act_capture.triggered.connect(lambda: threading.Thread(target=do_capture, daemon=True).start())
+        menu.addAction(act_capture)
+
+        act_open_folder = QAction("📁 打开截图保存目录", menu)
+        act_open_folder.triggered.connect(self.open_screenshots_folder)
+        menu.addAction(act_open_folder)
+
+        menu.addSeparator()
+
+        # 独占接管切换
+        self.act_swallow = QAction("🔲 独占按键接管 (吃掉按键)", menu)
+        self.act_swallow.setCheckable(True)
+        self.act_swallow.setChecked(CURRENT_CONFIG.get("exclusive_swallow_key", False))
+        self.act_swallow.triggered.connect(self.toggle_swallow_mode)
+        menu.addAction(self.act_swallow)
+
+        # 提示音切换
+        self.act_sound = QAction("🔊 截屏提示音", menu)
+        self.act_sound.setCheckable(True)
+        self.act_sound.setChecked(CURRENT_CONFIG.get("play_sound", True))
+        self.act_sound.triggered.connect(self.toggle_sound_mode)
+        menu.addAction(self.act_sound)
+
+        menu.addSeparator()
+
+        act_exit = QAction("🚪 退出服务", menu)
+        act_exit.triggered.connect(self.app.quit)
+        menu.addAction(act_exit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+
+    def open_screenshots_folder(self):
+        if IS_WINDOWS:
+            os.startfile(PICTURES_DIR)
+        else:
+            os.system(f"xdg-open '{PICTURES_DIR}' &")
+
+    def toggle_swallow_mode(self, checked):
+        CURRENT_CONFIG["exclusive_swallow_key"] = checked
+        save_config(CURRENT_CONFIG)
+        log(f"⚙️ 独占按键接管模式已更新为: {checked}")
+
+    def toggle_sound_mode(self, checked):
+        CURRENT_CONFIG["play_sound"] = checked
+        save_config(CURRENT_CONFIG)
+        log(f"⚙️ 截屏提示音已更新为: {checked}")
 
     def show_toast_ui(self, file_path, pil_img):
         for t in list(self.active_toasts):
@@ -837,7 +960,6 @@ def do_capture():
     except Exception as e:
         log(f"❌ 截屏过程出错: {e}")
 
-# Windows Win32 钩子
 if IS_WINDOWS:
     WH_KEYBOARD_LL = 13
     WM_KEYUP = 0x0101
@@ -854,6 +976,9 @@ if IS_WINDOWS:
                 if kb_struct.vkCode == VK_SNAPSHOT:
                     if wParam in (WM_KEYUP, WM_SYSKEYUP):
                         threading.Thread(target=do_capture, daemon=True).start()
+                        # 若开启了独占拦截，则直接返回 1 吃掉按键，不传递给系统原生工具；否则正常放行共存
+                        if CURRENT_CONFIG.get("exclusive_swallow_key", False):
+                            return 1
                         return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
         except Exception:
             pass
@@ -893,12 +1018,10 @@ if IS_WINDOWS:
             install_hook()
 
 else:
-    # Linux 平台钩子 (基于 pynput / X11 底层监听)
     linux_listener = None
 
     def on_linux_key_press(key):
         try:
-            # 兼容 PrintScreen / Key.print_screen
             key_name = str(key)
             if 'print_screen' in key_name or key_name == '<65377>' or getattr(key, 'name', '') == 'print_screen':
                 threading.Thread(target=do_capture, daemon=True).start()
@@ -933,7 +1056,6 @@ else:
             log("⚠️ Linux 看门狗探测到监听器已退出，正在重启...")
             install_hook()
 
-
 def main():
     global coordinator
     
@@ -942,9 +1064,10 @@ def main():
     )
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(create_app_icon())
     app.aboutToQuit.connect(uninstall_hook)
 
-    coordinator = ScreenshotCoordinator()
+    coordinator = ScreenshotCoordinator(app)
 
     if not install_hook():
         log("⚠️ 全局钩子安装失败，但应用界面仍可工作。")
@@ -954,7 +1077,7 @@ def main():
     watchdog_timer.start(10000)
 
     platform_name = "Windows" if IS_WINDOWS else "Linux"
-    log(f"🚀 Win-Force-Screenshot ({platform_name} 跨平台就绪版) 已全面启动！")
+    log(f"🚀 Win-Force-Screenshot ({platform_name} 产品就绪版) 已全面启动！")
     sys.exit(app.exec())
 
 if __name__ == "__main__":
