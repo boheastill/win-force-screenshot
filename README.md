@@ -16,6 +16,17 @@
 
 ---
 
+## 🌟 核心升级特性 (v1.1.0 Highlights)
+
+* **🛡️ 默认独占接管 (Exclusive Swallow)**：默认吃掉原生 `Print Screen` 按键，彻底终结多工具“双触发”冲突；可在托盘右键一键切换为兼容共存模式。
+* **⚡ 智能单击 / 双击双模交互 (Single vs Double Press)**：
+  * **单击 `Print Screen`**：瞬间 0 延迟存入剪贴板 + 原图归档 + 屏幕微闪确认 + 右下角 3.5s 智能悬浮卡片；
+  * **双击 `Print Screen` (350ms 内)**：**直接秒开全屏批注画板**（无需鼠标点击，即刻开始画箭头、框选打码与裁剪）！
+* **✨ 视觉/听觉双重正反馈 (Screen Flash & Shutter Sound)**：
+  * 引入 iOS/macOS 风格的 **全屏毫秒级微闪 (90ms White Flash)** 与系统快门音，即便在**完全静音或全屏游戏**中，也能 100% 明确感知“截屏已成功”！
+
+---
+
 ## 🌟 为什么需要它？(The Core Problem & Solution)
 
 <p align="center">
@@ -34,15 +45,11 @@
 </p>
 
 ```
-按下 Print Screen
+按键触发 (Print Screen)
        │
-       ├─► 1. 【0延迟直通】瞬间完成全屏捕获 ──► 自动写入剪贴板 (CF_DIB) ──► 原图存盘 (可直接 Ctrl+V 粘贴)
+       ├─►【单击】──► 0延迟直通剪贴板 (CF_DIB) ──► 屏幕微闪确认 ──► 3.5s 智能悬浮预览 (点击可就地编辑)
        │
-       └─► 2. 【右下角智能悬浮预览】(类似 macOS / iOS 体验，WS_EX_NOACTIVATE 不抢焦点)
-                 │
-                 ├─► 忽略不理：3.5 秒后自动淡出消失，不影响游戏打字
-                 │
-                 └─► 点击卡片：原地展开【现代化快速批注工作台】
+       └─►【双击】──► 瞬间截屏 ──► 【直接秒开全屏批注画板】(框选/裁剪/打码/箭头，按 Enter 覆盖复制)
 ```
 
 ---
@@ -53,7 +60,7 @@
   <img src="assets/markup_toolbar_guide.png" alt="Markup Toolbar Guide" width="100%" />
 </p>
 
-点击右下角卡片即可秒级唤起全屏批注画板，工具一览：
+点击右下角卡片或**直接双击 `Print Screen`** 即可秒级唤起全屏批注画板：
 
 | 工具 | 快捷键 / 操作 | 功能说明 (Features) |
 | :--- | :--- | :--- |
@@ -103,40 +110,11 @@ cd win-force-screenshot
 在 Windows 任务栏右下角找到小相机图标，右键即可自由控制：
 * **📸 立即截屏**：无需按键，随时手动触发。
 * **📁 打开截图保存目录**：一键直达 `此电脑\图片\Screenshots`。
-* **🔲 独占按键接管 (吃掉按键)**：
-  * *未勾选 (默认)*：兼容共存，放行给系统其他截图软件；
-  * *勾选*：彻底独占拦截 `Print Screen`，全系统只由本工具统一处理。
-* **🔊 截屏提示音**：开启/关闭拍照“滴”提示音。
+* **🔲 独占按键接管 (吃掉原生按键)**：默认勾选（独占），取消勾选即可与系统其他截图软件共存。
+* **⚡ 双击 PrtScn 直开全屏画板**：开启后双击 Print Screen 秒进画板模式。
+* **✨ 截屏屏幕微闪正反馈**：开启后截屏全屏毫秒微闪确认。
+* **🔊 快门提示音**：开启/关闭拍照声音。
 * **🚪 退出服务**。
-
----
-
-## 📂 项目结构 (Project Structure)
-
-```text
-win-force-screenshot/
-├── README.md                           # 📖 中英双语图文完整使用指南
-├── requirements.txt                    # 📦 Python 依赖清单
-├── LICENSE                             # 📄 MIT 开源许可
-├── assets/                             # 🖼️ 高清视觉流程图与教程图解
-│   ├── hero_banner.png
-│   ├── workflow_demo.png
-│   ├── uipi_comparison.png
-│   └── markup_toolbar_guide.png
-├── src/
-│   └── force_screenshot.py            # ⚡ 核心实现 (Windows/Linux 跨平台自适应 + 托盘 + 画板)
-├── scripts/
-│   ├── install_service.bat             # [Windows] 管理员一键安装与开机自启 (优先调用单文件 EXE)
-│   ├── uninstall_service.bat           # [Windows] 一键卸载与清理服务
-│   ├── start_foreground.bat            # [Windows] 前台控制台调试运行 (看实时日志)
-│   ├── stop_service.bat                # [Windows] 停止后台运行实例
-│   ├── build_standalone.bat            # [Windows] 一键打包单文件独立 EXE 绿色版
-│   ├── install_linux.sh                # [Linux] 一键注册 systemd 用户服务
-│   └── uninstall_linux.sh              # [Linux] 卸载 Linux 服务
-└── docs/
-    ├── ARCHITECTURE.md                 # 🧠 UIPI 穿透、64位 Win32 ABI 与防死锁原理解析
-    └── TECH_STACK_COMPARISON.md        # 📊 四大工程技术栈 (Python/C#/Go/Rust) 深度权衡报告
-```
 
 ---
 

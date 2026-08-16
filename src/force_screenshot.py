@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Universal Force Screenshot & Instant Annotation Suite (Product Edition)
-- 全局最高权限底层键盘钩子 (Windows: 64-bit WH_KEYBOARD_LL; Linux: Universal Key Listener)
-- 独占拦截 / 兼容放行可配置 (默认非破坏性放行，可一键切换为独占接管)
-- 0 延迟安全剪贴板写入 (Windows: CF_DIB; Linux: QClipboard)
-- 现代化浮动预览 Toast (Windows: WS_EX_NOACTIVATE; Linux: Frameless ToolWindow)
-- 轻量批注工作台 (裁剪、360°全向箭头、矩形、椭圆、画笔Path缓存、马赛克隐私、文字气泡、撤销栈)
-- 系统托盘驻留与交互菜单 (System Tray Icon)
-- 本地配置持久化 (config.json)
+Universal Force Screenshot & Instant Annotation Suite (Product Edition v2)
+- 默认独占吃掉原生按键 (可在托盘一键切换兼容模式)
+- ⚡ 智能双击 / 单击双模：
+    * 单击 PrintScreen: 瞬间直通剪贴板 + 原图归档 + 屏幕微闪确认 + 右下角 3.5s Toast 预览
+    * 双击 PrintScreen (350ms内): 瞬间截屏并【直接秒开全屏批注画板】（极速就地编辑/裁剪/打码）
+- 🌟 视觉正反馈：iOS/macOS 风格全屏毫秒级微闪 (White Flash, 90ms)，静音状态下也能 100% 确认截屏成功
+- 🔊 听觉正反馈：系统级快门提示音 (MessageBeep / QSound)
+- 🛡️ 64位 Win32 底层钩子 (WH_KEYBOARD_LL) + 计划任务最高权限 (UIPI 彻底穿透)
+- 📷 系统托盘驻留控制 (托盘菜单一键控制独占、双击、提示音、打开目录)
+- 🐧 Linux X11 & Wayland 原生支持
 """
 
 import os
@@ -46,8 +48,10 @@ CONFIG_FILE = os.path.join(APP_DIR, 'config.json')
 LOG_FILE = os.path.join(APP_DIR, 'force_screenshot.log')
 
 DEFAULT_CONFIG = {
-    "exclusive_swallow_key": False,  # 是否独占拦截 (True: 吃掉按键不传递给其他程序; False: 兼容共存)
-    "play_sound": True,              # 是否播放提示音
+    "exclusive_swallow_key": True,   # 默认独占拦截 (吃掉原生按键，避免双触发；可按需开启共存)
+    "enable_double_click_edit": True,# 双击 PrintScreen 直接秒开全屏画板
+    "enable_screen_flash": True,     # 截屏时屏幕微闪正反馈 (即便静音也能 100% 确认成功)
+    "play_sound": True,              # 是否播放快门提示音
     "toast_duration_ms": 3500,       # 悬浮预览停留毫秒数
     "pictures_dir": os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Pictures', 'Screenshots')
 }
@@ -83,15 +87,19 @@ def log(msg):
     except Exception:
         pass
 
-def play_feedback_sound(freq=1200, duration_ms=60):
+def play_feedback_sound():
     if not CURRENT_CONFIG.get("play_sound", True):
         return
     if IS_WINDOWS:
         try:
             import winsound
-            winsound.Beep(freq, duration_ms)
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
         except Exception:
-            pass
+            try:
+                import winsound
+                winsound.Beep(1400, 60)
+            except Exception:
+                pass
     else:
         QApplication.beep()
 
@@ -212,31 +220,55 @@ def qpixmap_to_pil(pixmap):
     return Image.frombuffer("RGBA", (width, height), bytes(ptr), "raw", "RGBA", 0, 1)
 
 def create_app_icon():
-    """动态生成精致的相机托盘图标"""
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     
-    # 渐变主体
     painter.setBrush(QBrush(QColor(0, 122, 255)))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawRoundedRect(2, 6, 28, 22, 6, 6)
     
-    # 镜头圈
     painter.setBrush(QBrush(QColor(255, 255, 255)))
     painter.drawEllipse(10, 11, 12, 12)
     painter.setBrush(QBrush(QColor(0, 122, 255)))
     painter.drawEllipse(13, 14, 6, 6)
     
-    # 顶部小突起
     painter.setBrush(QBrush(QColor(0, 100, 220)))
     painter.drawRoundedRect(7, 3, 8, 4, 2, 2)
     painter.end()
     return QIcon(pixmap)
 
 # -------------------------------------------------------------
-# 3. 现代化浮动预览 Toast 卡片 (macOS / iOS 风格)
+# 3. 毫秒级全屏微闪正反馈 (Screen Flash Feedback)
+# -------------------------------------------------------------
+class ScreenFlashOverlay(QWidget):
+    def __init__(self, target_screen=None):
+        super().__init__()
+        self.target_screen = target_screen or QApplication.primaryScreen()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | 
+            Qt.WindowType.WindowStaysOnTopHint | 
+            Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        
+        self.setGeometry(self.target_screen.geometry())
+        self.setStyleSheet("background-color: rgba(255, 255, 255, 180);")
+
+        self.anim = QPropertyAnimation(self, b"windowOpacity")
+        self.anim.setDuration(120)
+        self.anim.setStartValue(1.0)
+        self.anim.setEndValue(0.0)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self.anim.finished.connect(self.close)
+        self.anim.start()
+
+# -------------------------------------------------------------
+# 4. 现代化浮动预览 Toast 卡片
 # -------------------------------------------------------------
 class ToastPreviewWindow(QWidget):
     request_edit = pyqtSignal(str, object)
@@ -278,28 +310,28 @@ class ToastPreviewWindow(QWidget):
             pass
 
     def init_ui(self):
-        self.setFixedSize(290, 185)
+        self.setFixedSize(300, 190)
         
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setContentsMargins(8, 8, 8, 8)
         
         self.card = QWidget(self)
         self.card.setObjectName("card")
         self.card.setStyleSheet("""
             #card {
-                background: rgba(26, 26, 30, 0.94);
-                border: 1px solid rgba(255, 255, 255, 0.18);
+                background: rgba(22, 24, 30, 0.96);
+                border: 1.5px solid rgba(0, 150, 255, 0.5);
                 border-radius: 12px;
             }
             #card:hover {
-                border: 1px solid rgba(0, 150, 255, 0.7);
-                background: rgba(32, 32, 38, 0.98);
+                border: 1.5px solid rgba(0, 200, 255, 0.9);
+                background: rgba(28, 32, 40, 0.98);
             }
         """)
         
         shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(20)
-        shadow.setColor(QColor(0, 0, 0, 160))
+        shadow.setBlurRadius(24)
+        shadow.setColor(QColor(0, 0, 0, 180))
         shadow.setOffset(0, 4)
         self.card.setGraphicsEffect(shadow)
 
@@ -310,8 +342,8 @@ class ToastPreviewWindow(QWidget):
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
         
-        lbl_badge = QLabel("📸 已截屏并复制", self.card)
-        lbl_badge.setStyleSheet("color: #4cd964; font-weight: bold; font-size: 13px;")
+        lbl_badge = QLabel("📸 已截屏并写入剪贴板", self.card)
+        lbl_badge.setStyleSheet("color: #34c759; font-weight: bold; font-size: 13px;")
         
         btn_close = QPushButton("✕", self.card)
         btn_close.setFixedSize(20, 20)
@@ -338,22 +370,22 @@ class ToastPreviewWindow(QWidget):
         card_layout.addLayout(header_layout)
 
         self.lbl_thumb = QLabel(self.card)
-        self.lbl_thumb.setFixedHeight(105)
+        self.lbl_thumb.setFixedHeight(110)
         self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_thumb.setStyleSheet("background: #111; border-radius: 6px; border: 1px solid #333;")
         
         scaled_thumb = self.pixmap.scaled(
-            246, 105, 
+            255, 110, 
             Qt.AspectRatioMode.KeepAspectRatio, 
             Qt.TransformationMode.SmoothTransformation
         )
         self.lbl_thumb.setPixmap(scaled_thumb)
         card_layout.addWidget(self.lbl_thumb)
 
-        lbl_tip = QLabel("点击卡片二次编辑 ✏️", self.card)
+        lbl_tip = QLabel("点击卡片二次编辑 · (双击PrtScn直达画板) ✏️", self.card)
         lbl_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_tip.setStyleSheet("color: #aaa; font-size: 11px;")
+        lbl_tip.setStyleSheet("color: #00b4d8; font-size: 11px; font-weight: 500;")
         card_layout.addWidget(lbl_tip)
 
         main_layout.addWidget(self.card)
@@ -369,12 +401,12 @@ class ToastPreviewWindow(QWidget):
         screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
         screen_geo = screen.availableGeometry()
         
-        x = screen_geo.right() - self.width() - 16
-        y = screen_geo.bottom() - self.height() - 16
+        x = screen_geo.right() - self.width() - 20
+        y = screen_geo.bottom() - self.height() - 20
         self.move(x, y)
 
         self.anim = QPropertyAnimation(self, b"windowOpacity")
-        self.anim.setDuration(220)
+        self.anim.setDuration(180)
         self.anim.setStartValue(0.0)
         self.anim.setEndValue(1.0)
         self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -397,14 +429,14 @@ class ToastPreviewWindow(QWidget):
 
     def close_smoothly(self):
         self.anim_out = QPropertyAnimation(self, b"windowOpacity")
-        self.anim_out.setDuration(250)
+        self.anim_out.setDuration(200)
         self.anim_out.setStartValue(self.windowOpacity())
         self.anim_out.setEndValue(0.0)
         self.anim_out.finished.connect(self.close)
         self.anim_out.start()
 
 # -------------------------------------------------------------
-# 4. 现代化轻量二次编辑画板 (Full Annotation Suite)
+# 5. 现代化轻量二次编辑画板 (Full Annotation Suite)
 # -------------------------------------------------------------
 class AnnotationItem:
     def __init__(self, itype, color=QColor(255, 59, 48), width=3):
@@ -687,8 +719,8 @@ class EditorWindow(QWidget):
         self.toolbar = QWidget(self)
         self.toolbar.setStyleSheet("""
             QWidget#toolbar {
-                background: rgba(24, 24, 28, 0.95);
-                border: 1px solid rgba(255, 255, 255, 0.2);
+                background: rgba(20, 22, 28, 0.96);
+                border: 1.5px solid rgba(0, 150, 255, 0.6);
                 border-radius: 12px;
             }
             QToolButton {
@@ -810,38 +842,38 @@ class EditorWindow(QWidget):
             final_img = self.canvas.get_final_rendered_image()
             copy_image_to_clipboard(final_img)
             final_img.save(self.file_path, "PNG")
-            play_feedback_sound(1400, 80)
+            play_feedback_sound()
             log(f"✏️ 批注完成！已重新存入剪贴板与磁盘: {self.file_path}")
         except Exception as e:
             log(f"❌ 保存批注图片失败: {e}")
         self.close()
 
 # -------------------------------------------------------------
-# 5. 全局调度器与系统托盘 (System Tray & Coordinator)
+# 6. 全局调度器与系统托盘 (System Tray & Coordinator)
 # -------------------------------------------------------------
 class ScreenshotCoordinator(QObject):
-    sig_capture_completed = pyqtSignal(str, object)
+    sig_capture_completed = pyqtSignal(str, object, bool) # (file_path, pil_img, direct_open_editor)
 
     def __init__(self, app):
         super().__init__()
         self.app = app
         self.active_toasts = []
         self.active_editors = []
-        self.sig_capture_completed.connect(self.show_toast_ui)
+        self.sig_capture_completed.connect(self.on_capture_completed)
         self.init_tray_icon()
 
     def init_tray_icon(self):
         self.tray = QSystemTrayIcon(create_app_icon(), self.app)
-        self.tray.setToolTip("Win-Force-Screenshot (全局强制截屏与智能批注)")
+        self.tray.setToolTip("Win-Force-Screenshot (单击存盘+Toast / 双击直达画板)")
 
         menu = QMenu()
         menu.setStyleSheet("""
             QMenu {
-                background: #222;
+                background: #1c1e24;
                 color: #eee;
-                border: 1px solid #444;
+                border: 1px solid #384252;
                 border-radius: 8px;
-                padding: 5px;
+                padding: 6px;
             }
             QMenu::item {
                 padding: 6px 20px;
@@ -859,7 +891,7 @@ class ScreenshotCoordinator(QObject):
         """)
 
         act_capture = QAction("📸 立即截屏 (Print Screen)", menu)
-        act_capture.triggered.connect(lambda: threading.Thread(target=do_capture, daemon=True).start())
+        act_capture.triggered.connect(lambda: threading.Thread(target=lambda: trigger_capture(force_direct_editor=False), daemon=True).start())
         menu.addAction(act_capture)
 
         act_open_folder = QAction("📁 打开截图保存目录", menu)
@@ -868,15 +900,29 @@ class ScreenshotCoordinator(QObject):
 
         menu.addSeparator()
 
-        # 独占接管切换
-        self.act_swallow = QAction("🔲 独占按键接管 (吃掉按键)", menu)
+        # 默认独占接管切换
+        self.act_swallow = QAction("🔲 独占按键接管 (吃掉原生按键)", menu)
         self.act_swallow.setCheckable(True)
-        self.act_swallow.setChecked(CURRENT_CONFIG.get("exclusive_swallow_key", False))
+        self.act_swallow.setChecked(CURRENT_CONFIG.get("exclusive_swallow_key", True))
         self.act_swallow.triggered.connect(self.toggle_swallow_mode)
         menu.addAction(self.act_swallow)
 
+        # 双击直接打开画板切换
+        self.act_double = QAction("⚡ 双击 PrtScn 直开全屏画板", menu)
+        self.act_double.setCheckable(True)
+        self.act_double.setChecked(CURRENT_CONFIG.get("enable_double_click_edit", True))
+        self.act_double.triggered.connect(self.toggle_double_mode)
+        menu.addAction(self.act_double)
+
+        # 屏幕闪烁反馈
+        self.act_flash = QAction("✨ 截屏屏幕微闪正反馈", menu)
+        self.act_flash.setCheckable(True)
+        self.act_flash.setChecked(CURRENT_CONFIG.get("enable_screen_flash", True))
+        self.act_flash.triggered.connect(self.toggle_flash_mode)
+        menu.addAction(self.act_flash)
+
         # 提示音切换
-        self.act_sound = QAction("🔊 截屏提示音", menu)
+        self.act_sound = QAction("🔊 快门提示音", menu)
         self.act_sound.setCheckable(True)
         self.act_sound.setChecked(CURRENT_CONFIG.get("play_sound", True))
         self.act_sound.triggered.connect(self.toggle_sound_mode)
@@ -902,10 +948,32 @@ class ScreenshotCoordinator(QObject):
         save_config(CURRENT_CONFIG)
         log(f"⚙️ 独占按键接管模式已更新为: {checked}")
 
+    def toggle_double_mode(self, checked):
+        CURRENT_CONFIG["enable_double_click_edit"] = checked
+        save_config(CURRENT_CONFIG)
+        log(f"⚙️ 双击直接编辑模式已更新为: {checked}")
+
+    def toggle_flash_mode(self, checked):
+        CURRENT_CONFIG["enable_screen_flash"] = checked
+        save_config(CURRENT_CONFIG)
+        log(f"⚙️ 屏幕微闪模式已更新为: {checked}")
+
     def toggle_sound_mode(self, checked):
         CURRENT_CONFIG["play_sound"] = checked
         save_config(CURRENT_CONFIG)
         log(f"⚙️ 截屏提示音已更新为: {checked}")
+
+    def on_capture_completed(self, file_path, pil_img, direct_open_editor):
+        # 屏幕微闪正反馈
+        if CURRENT_CONFIG.get("enable_screen_flash", True):
+            active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            flash = ScreenFlashOverlay(active_screen)
+            flash.show()
+
+        if direct_open_editor:
+            self.open_editor_ui(file_path, pil_img)
+        else:
+            self.show_toast_ui(file_path, pil_img)
 
     def show_toast_ui(self, file_path, pil_img):
         for t in list(self.active_toasts):
@@ -922,6 +990,13 @@ class ScreenshotCoordinator(QObject):
         toast.show()
 
     def open_editor_ui(self, file_path, pil_img):
+        for t in list(self.active_toasts):
+            try:
+                t.close()
+            except Exception:
+                pass
+        self.active_toasts.clear()
+
         active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
         editor = EditorWindow(file_path, pil_img, target_screen=active_screen)
         editor.destroyed.connect(lambda: self.active_editors.remove(editor) if editor in self.active_editors else None)
@@ -929,17 +1004,18 @@ class ScreenshotCoordinator(QObject):
         editor.showFullScreen()
 
 # -------------------------------------------------------------
-# 6. 底层键盘钩子与看门狗服务 (Windows & Linux 双平台自适应)
+# 7. 底层键盘钩子、双击判别与看门狗服务
 # -------------------------------------------------------------
 coordinator = None
+last_press_time = 0
 last_capture_time = 0
 capture_lock = threading.Lock()
 
-def do_capture():
+def trigger_capture(force_direct_editor=False):
     global last_capture_time
     with capture_lock:
         now = time.time()
-        if now - last_capture_time < 0.35:
+        if not force_direct_editor and (now - last_capture_time < 0.25):
             return
         last_capture_time = now
 
@@ -951,14 +1027,27 @@ def do_capture():
         save_path = os.path.join(PICTURES_DIR, f"Screenshot_{timestamp_str}.png")
         img.save(save_path, "PNG")
         
-        play_feedback_sound(1200, 60)
-        log(f"📸 强制截屏成功! 尺寸: {img.size[0]}x{img.size[1]} | 保存至: {save_path}")
+        play_feedback_sound()
+        log(f"📸 强制截屏成功! 尺寸: {img.size[0]}x{img.size[1]} | 直开画板: {force_direct_editor} | 保存至: {save_path}")
         
         if coordinator:
-            coordinator.sig_capture_completed.emit(save_path, img)
+            coordinator.sig_capture_completed.emit(save_path, img, force_direct_editor)
 
     except Exception as e:
         log(f"❌ 截屏过程出错: {e}")
+
+def handle_key_press_event():
+    global last_press_time
+    now = time.time()
+    interval = now - last_press_time
+    last_press_time = now
+
+    is_double_click = False
+    if CURRENT_CONFIG.get("enable_double_click_edit", True) and (0.05 < interval < 0.38):
+        is_double_click = True
+        log(f"⚡ 探测到双击 PrintScreen (间隔: {int(interval*1000)}ms)，直达全屏批注画板！")
+
+    threading.Thread(target=lambda: trigger_capture(force_direct_editor=is_double_click), daemon=True).start()
 
 if IS_WINDOWS:
     WH_KEYBOARD_LL = 13
@@ -975,9 +1064,9 @@ if IS_WINDOWS:
                 kb_struct = ctypes.cast(lParam, PKBDLLHOOKSTRUCT).contents
                 if kb_struct.vkCode == VK_SNAPSHOT:
                     if wParam in (WM_KEYUP, WM_SYSKEYUP):
-                        threading.Thread(target=do_capture, daemon=True).start()
-                        # 若开启了独占拦截，则直接返回 1 吃掉按键，不传递给系统原生工具；否则正常放行共存
-                        if CURRENT_CONFIG.get("exclusive_swallow_key", False):
+                        handle_key_press_event()
+                        # 默认独占拦截：直接返回 1 吃掉按键，彻底防止其他程序产生双触发；若用户关闭独占则放行
+                        if CURRENT_CONFIG.get("exclusive_swallow_key", True):
                             return 1
                         return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
         except Exception:
@@ -1024,7 +1113,7 @@ else:
         try:
             key_name = str(key)
             if 'print_screen' in key_name or key_name == '<65377>' or getattr(key, 'name', '') == 'print_screen':
-                threading.Thread(target=do_capture, daemon=True).start()
+                handle_key_press_event()
         except Exception:
             pass
 
@@ -1077,7 +1166,7 @@ def main():
     watchdog_timer.start(10000)
 
     platform_name = "Windows" if IS_WINDOWS else "Linux"
-    log(f"🚀 Win-Force-Screenshot ({platform_name} 产品就绪版) 已全面启动！")
+    log(f"🚀 Win-Force-Screenshot ({platform_name} 产品就绪版 v2) 已全面启动！")
     sys.exit(app.exec())
 
 if __name__ == "__main__":
