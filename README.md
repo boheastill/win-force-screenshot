@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>⚡ 100% Reliable Global Screenshot & macOS-Style Instant Markup for Windows & Linux</strong><br>
-  <em>专治各种“管理员/驱动/游戏窗口按键失灵”顽疾 · 0延迟极速存盘 · 3.5s智能悬浮就地批注 · 绿色单文件免配环境</em>
+  <strong>⚡ High-Integrity Global Screenshot & Lightweight Annotation Suite for Windows & Linux</strong><br>
+  <em>解决高特权级窗口（Administrator / UAC）热键屏蔽问题 · 异步剪贴板与磁盘流水线 · 3.5s 悬浮预览与矢量标注 · 绿色单文件分发</em>
 </p>
 
 <p align="center">
@@ -16,29 +16,29 @@
 
 ---
 
-## 🌟 核心升级特性 (v1.1.0 Highlights)
+## 🌟 核心特性 (Key Features)
 
-* **🛡️ 默认独占接管 (Exclusive Swallow)**：默认吃掉原生 `Print Screen` 按键，彻底终结多工具“双触发”冲突；可在托盘右键一键切换为兼容共存模式。
-* **⚡ 智能单击 / 双击双模交互 (Single vs Double Press)**：
-  * **单击 `Print Screen`**：瞬间 0 延迟存入剪贴板 + 原图归档 + 屏幕微闪确认 + 右下角 3.5s 智能悬浮卡片；
-  * **双击 `Print Screen` (350ms 内)**：**直接秒开全屏批注画板**（无需鼠标点击，即刻开始画箭头、框选打码与裁剪）！
-* **✨ 视觉/听觉双重正反馈 (Screen Flash & Shutter Sound)**：
-  * 引入 iOS/macOS 风格的 **全屏毫秒级微闪 (90ms White Flash)** 与系统快门音，即便在**完全静音或全屏游戏**中，也能 100% 明确感知“截屏已成功”！
+* **🛡️ 默认独占按键拦截 (Exclusive Key Swallow)**：拦截 `VK_SNAPSHOT` 消息，避免与系统自带工具或第三方截屏软件产生并发触发冲突；支持在系统托盘切换为共存放行模式。
+* **⚡ 单击 / 双击双模交互 (Single vs Double Press)**：
+  * **单击 `Print Screen`**：捕获全屏并写入剪贴板 (CF_DIB) 与本地磁盘，触发屏幕微闪反馈与右下角 3.5s 悬浮预览卡片；
+  * **双击 `Print Screen` (350ms 内)**：直接调出全屏矢量批注工作台（就地进行框选、打码、箭头标注与裁剪）。
+* **✨ 视觉/听觉双重正反馈 (Visual & Auditory Feedback)**：
+  * 提供毫秒级全屏微闪 (90ms White Flash) 与系统快门音，在全屏应用或静音环境下提供明确的操作完成确认。
 
 ---
 
-## 🌟 为什么需要它？(The Core Problem & Solution)
+## 🔬 技术背景与方案 (Problem & Technical Solution)
 
 <p align="center">
   <img src="assets/uipi_comparison.png" alt="UIPI Comparison" width="100%" />
 </p>
 
-* **❌ 传统工具的痛点 (Pain Point)**：当你打开 **Zadig (USB驱动工具)、刷机工具 (EDL/MiUnlock/紫罗兰)、任务管理器、注册表、或独占全屏游戏** 时，由于 Windows **UIPI (用户界面特权隔离)** 机制，系统自带的 `Win+Shift+S` 或 Snipaste 的键盘按键会**直接被内核丢弃并失效**。
-* **✅ 本项目的解法 (Solution)**：通过 64 位原生系统级钩子（`WH_KEYBOARD_LL`）结合系统计划任务最高特权（`RL HIGHEST`），**同等/更高权限穿透 UIPI 屏障，无论当前前台是什么程序，按键 100% 必定强制捕获！**
+* **常规截图工具局限 (Limitation)**：当前台激活 **Zadig (USB驱动工具)、刷机工具 (EDL/MiUnlock)、任务管理器、注册表编辑器或独占全屏游戏** 等高特权级进程时，受 Windows **UIPI (User Interface Privilege Isolation)** 机制限制，运行于标准权限（Medium Integrity Level）的常规热键监听（如系统自带 `Win+Shift+S` 或 Snipaste）其键盘钩子消息会被内核丢弃。
+* **本项目的解决方案 (Technical Approach)**：通过 64 位原生键盘底层钩子（`WH_KEYBOARD_LL`）结合系统计划任务最高可用权限（`RL HIGHEST`），使监听进程处于同等或更高特权级，满足 UIPI 消息传递策略，确保在前台运行各类特权级程序时热键均能被正常捕获与处理。
 
 ---
 
-## ⚡ 极简交互流程 (4-Step Intuitive Workflow)
+## ⚡ 交互流程 (Interactive Workflow)
 
 <p align="center">
   <img src="assets/workflow_demo.png" alt="Workflow Demo" width="100%" />
@@ -47,50 +47,50 @@
 ```
 按键触发 (Print Screen)
        │
-       ├─►【单击】──► 0延迟直通剪贴板 (CF_DIB) ──► 屏幕微闪确认 ──► 3.5s 智能悬浮预览 (点击可就地编辑)
+       ├─►【单击】──► 写入剪贴板 (CF_DIB) ──► 屏幕微闪确认 ──► 3.5s 悬浮预览卡片 (可点击展开编辑)
        │
-       └─►【双击】──► 瞬间截屏 ──► 【直接秒开全屏批注画板】(框选/裁剪/打码/箭头，按 Enter 覆盖复制)
+       └─►【双击】──► 触发截屏 ──► 【直接调出全屏矢量批注工作台】(框选/裁剪/打码/箭头，按 Enter 覆盖复制)
 ```
 
 ---
 
-## 🎨 全功能快速批注工作台 (Instant Markup Suite)
+## 🎨 快速批注工作台 (Markup Suite)
 
 <p align="center">
   <img src="assets/markup_toolbar_guide.png" alt="Markup Toolbar Guide" width="100%" />
 </p>
 
-点击右下角卡片或**直接双击 `Print Screen`** 即可秒级唤起全屏批注画板：
+点击右下角卡片或直接双击 `Print Screen` 即可唤起全屏批注画板：
 
 | 工具 | 快捷键 / 操作 | 功能说明 (Features) |
 | :--- | :--- | :--- |
-| **✂️ 自由裁剪 (Crop)** | 鼠标拖拽框选 | 自由裁剪任意感兴趣区域，周边自动呈现电影级暗化遮罩 |
-| **➡️ 360° 箭头 (Arrow)** | 鼠标拉线 | **真·全向箭头**（严格从起点指向终点，指示清晰无变形） |
-| **🔲 矩形 / ⭕ 椭圆** | 拖拽绘制 | 重点区域加框高亮，支持 5 种预设高对比度色彩切换 |
-| **✏️ 涂鸦画笔 (Pen)** | 自由书写 | 内置 **Path 贝塞尔缓存加速**，高刷电竞鼠标快速涂鸦 0 掉帧 |
-| **🔲 隐私马赛克 (Mosaic)** | 框选区域 | **隐私遮挡神器**（自动像素化遮挡密码、敏感 Token） |
-| **🔤 气泡文字 (Text)** | 点击画板输入 | 高对比度半透明气泡文字标注 |
-| **↩️ 撤销历史 (Undo)** | **`Ctrl + Z`** | 支持 50 步撤销深度与内存防爆保护 |
-| **✔️ 完成并复制** | **`Enter` 回车** | 自动合并所有图层，**重新写入剪贴板**并覆盖原图，随时可用 |
-| **❌ 退出** | **`Esc`** | 放弃编辑退出 |
+| **✂️ 自由裁剪 (Crop)** | 鼠标拖拽框选 | 裁剪选定区域，未选区域呈现暗化遮罩 |
+| **➡️ 矢量箭头 (Arrow)** | 鼠标拉线 | **任意角度矢量箭头**（沿起点指向终点精确渲染） |
+| **🔲 矩形 / ⭕ 椭圆** | 拖拽绘制 | 重点区域高亮框选，支持预设 5 种高对比度色彩 |
+| **✏️ 涂鸦画笔 (Pen)** | 自由书写 | 基于 **QPainterPath 贝塞尔曲线缓存**，降低高频鼠标移动重绘开销 |
+| **🔲 隐私马赛克 (Mosaic)** | 框选区域 | **区域像素化模糊**（用于遮挡密码、敏感 Token 等隐私数据） |
+| **🔤 气泡文字 (Text)** | 点击画板输入 | 带半透明背景框的高可读性文字标注 |
+| **↩️ 撤销历史 (Undo)** | **`Ctrl + Z`** | 支持 50 步撤销历史记录与内存上限保护 |
+| **✔️ 完成并复制** | **`Enter` 回车** | 合并图层，重新写入剪贴板并覆盖保存磁盘文件 |
+| **❌ 退出** | **`Esc`** | 放弃当前编辑并退出 |
 
 ---
 
-## 🚀 跨平台快速部署 (Quick Start)
+## 🚀 部署指南 (Deployment Guide)
 
-### 🪟 Windows 部署（小白 0 思考 / 免装 Python）
+### 🪟 Windows 部署（单文件绿色版 / 免安装 Python）
 
-> **推荐下载方式**：前往 [Releases 页面](https://github.com/boheastill/win-force-screenshot/releases/latest) 下载打包好的 `win-force-screenshot.exe` 单文件绿色版。
+> **推荐使用**：直接从 [Releases 页面](https://github.com/boheastill/win-force-screenshot/releases/latest) 下载预编译的 `win-force-screenshot.exe` 单文件版。
 
-1. **克隆或下载项目**：
+1. **获取项目代码或文件**：
    ```bash
    git clone https://github.com/boheastill/win-force-screenshot.git
    cd win-force-screenshot
    ```
-2. **一键安装**：
-   * 进入 `scripts` 目录，双击运行 **`install_service.bat`**；
-   * *(在弹出的管理员 UAC 授权提示中点击「是」即可)*；
-   * **完工！** 安装脚本会自动将程序注册进系统计划任务，开机自启并在后台以最高权限静默运行。
+2. **执行服务安装**：
+   * 进入 `scripts` 目录，以管理员身份运行 **`install_service.bat`**；
+   * *(在 UAC 授权提示中确认允许)*；
+   * 脚本会自动将程序注册至 Windows 计划任务，并配置开机自启与最高运行权限。
 
 ---
 
@@ -101,23 +101,22 @@ git clone https://github.com/boheastill/win-force-screenshot.git
 cd win-force-screenshot
 ./scripts/install_linux.sh
 ```
-*服务将自动注册为 `systemd --user` 用户级常驻守护进程并在开机时自启。*
+*服务将自动注册为 `systemd --user` 用户级常驻进程并在登录时启动。*
 
 ---
 
 ## 📷 系统托盘菜单 (System Tray)
 
-在 Windows 任务栏右下角找到小相机图标，右键即可自由控制：
-* **📸 立即截屏**：无需按键，随时手动触发。
-* **📁 打开截图保存目录**：一键直达 `此电脑\图片\Screenshots`。
-* **🔲 独占按键接管 (吃掉原生按键)**：默认勾选（独占），取消勾选即可与系统其他截图软件共存。
-* **⚡ 双击 PrtScn 直开全屏画板**：开启后双击 Print Screen 秒进画板模式。
-* **✨ 截屏屏幕微闪正反馈**：开启后截屏全屏毫秒微闪确认。
-* **🔊 快门提示音**：开启/关闭拍照声音。
+任务栏右下角常驻图标，右键提供以下控制选项：
+* **📸 立即截屏**：手动触发屏幕捕获。
+* **📁 打开截图保存目录**：直达本地保存目录 `Pictures\Screenshots`。
+* **🔲 独占按键接管 (吃掉原生按键)**：勾选（默认）为独占拦截；取消勾选为与系统原生或其他截图工具共存。
+* **⚡ 双击 PrtScn 直开全屏画板**：开启后双击 Print Screen 直接进入批注画板。
+* **✨ 截屏屏幕微闪正反馈**：开启后截屏触发全屏 90ms 微闪提示。
+* **🔊 快门提示音**：开启/关闭触发时的系统提示音。
 * **🚪 退出服务**。
 
 ---
 
 ## 📄 License
-Released under the [MIT License](LICENSE) © 2026 [boheastill](https://github.com/boheastill).  
-欢迎提 Issue 或 PR 贡献代码！如果觉得有用，请在右上角点个 **Star ⭐** 鼓励作者！
+Released under the [MIT License](LICENSE) © 2026 [boheastill](https://github.com/boheastill).

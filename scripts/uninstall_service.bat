@@ -11,7 +11,7 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
-echo 正在停止并彻底移除 Win-Force-Screenshot 服务与进程...
+echo 正在停止并移除 Win-Force-Screenshot 计划任务与相关进程...
 schtasks /End /TN "ForceScreenshotService" >nul 2>&1
 schtasks /Delete /TN "ForceScreenshotService" /F >nul 2>&1
 
@@ -19,6 +19,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*force_screenshot.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
 echo.
-echo ✅ 服务已成功卸载并彻底清理。
+echo ✅ 服务与后台进程已成功清理。
 echo.
 pause

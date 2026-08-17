@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Universal Force Screenshot & Instant Annotation Suite (Product Edition v2)
-- 默认独占吃掉原生按键 (可在托盘一键切换兼容模式)
-- ⚡ 智能双击 / 单击双模：
-    * 单击 PrintScreen: 瞬间直通剪贴板 + 原图归档 + 屏幕微闪确认 + 右下角 3.5s Toast 预览
-    * 双击 PrintScreen (350ms内): 瞬间截屏并【直接秒开全屏批注画板】（极速就地编辑/裁剪/打码）
-- 🌟 视觉正反馈：iOS/macOS 风格全屏毫秒级微闪 (White Flash, 90ms)，静音状态下也能 100% 确认截屏成功
-- 🔊 听觉正反馈：系统级快门提示音 (MessageBeep / QSound)
-- 🛡️ 64位 Win32 底层钩子 (WH_KEYBOARD_LL) + 计划任务最高权限 (UIPI 彻底穿透)
-- 📷 系统托盘驻留控制 (托盘菜单一键控制独占、双击、提示音、打开目录)
-- 🐧 Linux X11 & Wayland 原生支持
+Universal Global Screenshot & Instant Annotation Suite
+- 默认独占拦截按键 (支持在托盘切换为共存模式)
+- 智能单击 / 双击双模：
+    * 单击 PrintScreen: 写入剪贴板 + 本地存盘 + 屏幕微闪反馈 + 3.5s 悬浮预览卡片
+    * 双击 PrintScreen (350ms 内): 触发截屏并直接调出全屏矢量批注工作台
+- 视觉与听觉反馈：全屏 90ms 微闪提示与系统提示音
+- 64 位 Win32 底层钩子 (WH_KEYBOARD_LL) + 计划任务特权级兼容 (UIPI)
+- 系统托盘驻留控制 (拦截模式、双击画板、提示音、保存目录)
+- Linux X11 & Wayland 平台支持
 """
 
 import os
@@ -48,10 +47,10 @@ CONFIG_FILE = os.path.join(APP_DIR, 'config.json')
 LOG_FILE = os.path.join(APP_DIR, 'force_screenshot.log')
 
 DEFAULT_CONFIG = {
-    "exclusive_swallow_key": True,   # 默认独占拦截 (吃掉原生按键，避免双触发；可按需开启共存)
-    "enable_double_click_edit": True,# 双击 PrintScreen 直接秒开全屏画板
-    "enable_screen_flash": True,     # 截屏时屏幕微闪正反馈 (即便静音也能 100% 确认成功)
-    "play_sound": True,              # 是否播放快门提示音
+    "exclusive_swallow_key": True,   # 独占拦截按键 (避免与其他截图程序并发冲突)
+    "enable_double_click_edit": True,# 双击 PrintScreen 打开全屏批注画板
+    "enable_screen_flash": True,     # 截屏时触发屏幕微闪反馈
+    "play_sound": True,              # 是否播放提示音
     "toast_duration_ms": 3500,       # 悬浮预览停留毫秒数
     "pictures_dir": os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Pictures', 'Screenshots')
 }
@@ -383,7 +382,7 @@ class ToastPreviewWindow(QWidget):
         self.lbl_thumb.setPixmap(scaled_thumb)
         card_layout.addWidget(self.lbl_thumb)
 
-        lbl_tip = QLabel("点击卡片二次编辑 · (双击PrtScn直达画板) ✏️", self.card)
+        lbl_tip = QLabel("点击卡片二次编辑 · (双击 PrtScn 进入画板) ✏️", self.card)
         lbl_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_tip.setStyleSheet("color: #00b4d8; font-size: 11px; font-weight: 500;")
         card_layout.addWidget(lbl_tip)
@@ -864,7 +863,7 @@ class ScreenshotCoordinator(QObject):
 
     def init_tray_icon(self):
         self.tray = QSystemTrayIcon(create_app_icon(), self.app)
-        self.tray.setToolTip("Win-Force-Screenshot (单击存盘+Toast / 双击直达画板)")
+        self.tray.setToolTip("Win-Force-Screenshot (单击存盘+预览 / 双击打开画板)")
 
         menu = QMenu()
         menu.setStyleSheet("""
@@ -901,28 +900,28 @@ class ScreenshotCoordinator(QObject):
         menu.addSeparator()
 
         # 默认独占接管切换
-        self.act_swallow = QAction("🔲 独占按键接管 (吃掉原生按键)", menu)
+        self.act_swallow = QAction("🔲 独占按键拦截 (Swallow Key)", menu)
         self.act_swallow.setCheckable(True)
         self.act_swallow.setChecked(CURRENT_CONFIG.get("exclusive_swallow_key", True))
         self.act_swallow.triggered.connect(self.toggle_swallow_mode)
         menu.addAction(self.act_swallow)
 
         # 双击直接打开画板切换
-        self.act_double = QAction("⚡ 双击 PrtScn 直开全屏画板", menu)
+        self.act_double = QAction("⚡ 双击 PrtScn 打开全屏画板", menu)
         self.act_double.setCheckable(True)
         self.act_double.setChecked(CURRENT_CONFIG.get("enable_double_click_edit", True))
         self.act_double.triggered.connect(self.toggle_double_mode)
         menu.addAction(self.act_double)
 
         # 屏幕闪烁反馈
-        self.act_flash = QAction("✨ 截屏屏幕微闪正反馈", menu)
+        self.act_flash = QAction("✨ 截屏屏幕微闪反馈", menu)
         self.act_flash.setCheckable(True)
         self.act_flash.setChecked(CURRENT_CONFIG.get("enable_screen_flash", True))
         self.act_flash.triggered.connect(self.toggle_flash_mode)
         menu.addAction(self.act_flash)
 
         # 提示音切换
-        self.act_sound = QAction("🔊 快门提示音", menu)
+        self.act_sound = QAction("🔊 截屏提示音", menu)
         self.act_sound.setCheckable(True)
         self.act_sound.setChecked(CURRENT_CONFIG.get("play_sound", True))
         self.act_sound.triggered.connect(self.toggle_sound_mode)
@@ -1045,7 +1044,7 @@ def handle_key_press_event():
     is_double_click = False
     if CURRENT_CONFIG.get("enable_double_click_edit", True) and (0.05 < interval < 0.38):
         is_double_click = True
-        log(f"⚡ 探测到双击 PrintScreen (间隔: {int(interval*1000)}ms)，直达全屏批注画板！")
+        log(f"⚡ 探测到双击 PrintScreen (间隔: {int(interval*1000)}ms)，调出全屏批注画板")
 
     threading.Thread(target=lambda: trigger_capture(force_direct_editor=is_double_click), daemon=True).start()
 
@@ -1065,7 +1064,7 @@ if IS_WINDOWS:
                 if kb_struct.vkCode == VK_SNAPSHOT:
                     if wParam in (WM_KEYUP, WM_SYSKEYUP):
                         handle_key_press_event()
-                        # 默认独占拦截：直接返回 1 吃掉按键，彻底防止其他程序产生双触发；若用户关闭独占则放行
+                        # 默认独占拦截：直接返回 1 拦截按键，防止其他程序产生重复捕获；若关闭独占则放行
                         if CURRENT_CONFIG.get("exclusive_swallow_key", True):
                             return 1
                         return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)

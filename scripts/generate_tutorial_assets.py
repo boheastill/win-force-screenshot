@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Generate High-Quality Bilingual Visual Tutorial Assets for README.md (v2 - High Contrast)
+Generate High-Quality Bilingual Visual Tutorial Assets for README.md (Technical & Restrained Style)
 """
 import os
-import math
 from PIL import Image, ImageDraw, ImageFont
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets')
@@ -28,22 +27,14 @@ def draw_rounded_rect(draw, bbox, radius, fill=None, outline=None, width=1):
 # -------------------------------------------------------------
 def generate_hero_banner():
     width, height = 1200, 420
-    # 纯黑灰底色 + 外边框，确保在 GitHub 浅色/深色主题下均完美融合
     img = Image.new("RGB", (width, height), (13, 16, 23))
     draw = ImageDraw.Draw(img)
 
     # 绘制外边框
     draw_rounded_rect(draw, [2, 2, width - 3, height - 3], 16, fill=(16, 20, 29), outline=(48, 54, 66), width=2)
 
-    # 渐变蓝色氛围微光
-    for r in range(260, 0, -6):
-        alpha = int(25 * (1 - r / 260))
-        # Pillow RGB direct blend
-        pass
-
     # Logo 卡片
     draw_rounded_rect(draw, [50, 42, 130, 122], 18, fill=(0, 122, 255))
-    # 相机外形
     draw_rounded_rect(draw, [66, 68, 114, 102], 6, fill=(255, 255, 255))
     draw.ellipse([78, 74, 102, 98], fill=(0, 122, 255))
     draw.ellipse([83, 79, 97, 93], fill=(255, 255, 255))
@@ -56,15 +47,15 @@ def generate_hero_banner():
     f_tag = get_font(12, bold=True)
 
     draw.text((150, 44), "Win-Force-Screenshot", font=f_title, fill=(255, 255, 255))
-    draw.text((150, 92), "Universal Global Screenshot & Instant Markup Suite (Windows & Linux)", font=f_sub, fill=(88, 166, 255))
-    draw.text((50, 142), "⚡ 专治管理员/驱动/游戏窗口按键失灵顽疾 · 0 延迟剪贴板直通 · macOS 级 3.5s 智能悬浮就地批注 · 绿色单文件免配环境", font=f_desc, fill=(201, 209, 217))
+    draw.text((150, 92), "Global Screenshot & Annotation Suite (Windows & Linux)", font=f_sub, fill=(88, 166, 255))
+    draw.text((50, 142), "⚡ 解决高特权级窗口热键屏蔽 · 异步剪贴板与磁盘流水线 · 3.5s 悬浮预览与矢量标注 · 绿色单文件分发", font=f_desc, fill=(201, 209, 217))
 
     # 4 大特性卡片
     cards = [
-        ("⚡ 100% 权限穿透 (UIPI Bypass)", "无视 Zadig / 任务管理器 / 游戏", (56, 139, 253)),
-        ("📸 0 延迟极速直通 (Instant CF_DIB)", "按下即存剪贴板 + 自动原图归档", (63, 185, 80)),
-        ("✏️ macOS 级即时批注 (Markup)", "裁剪 / 360°全向箭头 / 马赛克 / 文字", (210, 153, 34)),
-        ("📦 绿色免装 Python (Zero-Dep)", "单文件 EXE 双击即用 · Linux 原生", (187, 128, 255))
+        ("⚡ UIPI 特权级兼容", "适配 Zadig / 任务管理器 / 游戏", (56, 139, 253)),
+        ("📸 剪贴板直通 (CF_DIB)", "异步写入剪贴板与本地磁盘归档", (63, 185, 80)),
+        ("✏️ 快速矢量批注 (Markup)", "自由裁剪 / 矢量箭头 / 马赛克 / 文字", (210, 153, 34)),
+        ("📦 绿色免配置分发 (Zero-Dep)", "单文件 EXE 双击即用 · Linux 原生", (187, 128, 255))
     ]
 
     card_w = 260
@@ -111,14 +102,14 @@ def generate_workflow_demo():
     f_step_title = get_font(15, bold=True)
     f_body = get_font(12, bold=False)
 
-    draw.text((50, 30), "⚡ 4-Step Intuitive Workflow (极简交互流程)", font=f_head, fill=(240, 246, 252))
-    draw.text((50, 65), "按下 Print Screen 键瞬间直通剪贴板，右下角智能浮窗自由掌控，随心二次编辑", font=f_sub, fill=(139, 148, 158))
+    draw.text((50, 30), "⚡ 4-Step Intuitive Workflow (交互流程)", font=f_head, fill=(240, 246, 252))
+    draw.text((50, 65), "按键触发全局捕获，支持单击快速存盘与双击直接调出矢量批注画板", font=f_sub, fill=(139, 148, 158))
 
     steps = [
-        ("Step 1", "按下 Print Screen", "Press [Print Screen] Key", "无视任何高权限前台窗口\n(Zadig/任务管理器/游戏)\n100% 必定捕获", (56, 139, 253)),
-        ("Step 2", "0延迟复制与存盘", "Instant Copy & Save (<30ms)", "自动写入 CF_DIB 剪贴板\n随时可 Ctrl+V 粘贴\n高清原图自动归档", (63, 185, 80)),
-        ("Step 3", "右下角悬浮预览卡片", "macOS-Style Toast (3.5s)", "半透明磨砂卡片滑出\nWS_EX_NOACTIVATE 不抢焦点\n不打扰游戏打字，自动淡出", (210, 153, 34)),
-        ("Step 4", "点击展开二次批注", "Instant Full Markup Suite", "就地展开画板：\n裁剪 / 360°箭头 / 矩形\n马赛克 / 文字 / Enter重复制", (187, 128, 255))
+        ("Step 1", "按下 Print Screen", "Press [Print Screen] Key", "满足 UIPI 特权级策略\n(Zadig/任务管理器/游戏)\n正常分发热键事件", (56, 139, 253)),
+        ("Step 2", "写入剪贴板与磁盘", "Direct Copy & Save (<30ms)", "标准 CF_DIB 格式写入\n随时可直接 Ctrl+V 粘贴\n原图按时间戳归档保存", (63, 185, 80)),
+        ("Step 3", "悬浮预览卡片", "Preview Toast (3.5s)", "半透明卡片提示\nWS_EX_NOACTIVATE 防失焦\n不中断前台打字，自动淡出", (210, 153, 34)),
+        ("Step 4", "展开矢量批注工作台", "Instant Markup Suite", "全屏批注画板：\n裁剪 / 矢量箭头 / 矩形\n马赛克 / 文字 / Enter 复制", (187, 128, 255))
     ]
 
     sw = 250
@@ -181,7 +172,7 @@ def generate_uipi_comparison():
     f_sub = get_font(13, bold=False)
 
     draw.text((50, 30), "🛡️ UIPI Privilege Isolation Barrier vs Win-Force-Screenshot", font=f_head, fill=(240, 246, 252))
-    draw.text((50, 65), "为什么传统截图软件在 Zadig / 刷机工具 / 全屏游戏中会失灵，我们如何彻底解决？", font=f_sub, fill=(139, 148, 158))
+    draw.text((50, 65), "关于 Windows 权限隔离导致热键屏蔽的底层机制与特权级匹配解决方案", font=f_sub, fill=(139, 148, 158))
 
     w_half = 520
     h_box = 280
@@ -190,13 +181,13 @@ def generate_uipi_comparison():
     # 左边：传统截图软件
     draw_rounded_rect(draw, [50, y_box, 50 + w_half, y_box + h_box], 12, fill=(28, 18, 22), outline=(248, 81, 73), width=2)
     draw_rounded_rect(draw, [70, y_box + 18, 260, y_box + 46], 8, fill=(218, 54, 51))
-    draw.text((82, y_box + 22), "❌ 传统截图 (Snipaste/原生)", font=get_font(12, bold=True), fill=(255, 255, 255))
+    draw.text((82, y_box + 22), "❌ 标准权限截图程序", font=get_font(12, bold=True), fill=(255, 255, 255))
 
     draw.text((70, y_box + 62), "• 运行权限：普通用户权限 (Medium Integrity Level)", font=get_font(12, bold=False), fill=(201, 209, 217))
     draw.text((70, y_box + 94), "• 遭遇场景：Zadig / 任务管理器 / 游戏 (High Integrity)", font=get_font(12, bold=False), fill=(201, 209, 217))
-    draw.text((70, y_box + 126), "• 系统响应：Windows UIPI 隔离直接丢弃按键钩子！", font=get_font(12, bold=True), fill=(255, 123, 114))
-    draw.text((70, y_box + 168), "💥 最终结果：按下 PrintScreen 毫无反应，按键被吞掉！", font=get_font(12, bold=True), fill=(255, 80, 80))
-    draw.text((70, y_box + 210), "必须手动最小化高权限窗口才能截图，体验极度割裂。", font=get_font(11, bold=False), fill=(139, 148, 158))
+    draw.text((70, y_box + 126), "• 系统响应：UIPI 机制直接丢弃跨权限级别的键盘钩子消息", font=get_font(12, bold=True), fill=(255, 123, 114))
+    draw.text((70, y_box + 168), "💥 实际表现：热键无响应，事件无法传递给监听程序", font=get_font(12, bold=True), fill=(255, 80, 80))
+    draw.text((70, y_box + 210), "需手动最小化高特权级窗口方可触发截屏。", font=get_font(11, bold=False), fill=(139, 148, 158))
 
     # 右边：Win-Force-Screenshot
     rx = 50 + w_half + 40
@@ -206,9 +197,9 @@ def generate_uipi_comparison():
 
     draw.text((rx + 20, y_box + 62), "• 运行权限：计划任务最高特权 (Highest Available)", font=get_font(12, bold=False), fill=(201, 209, 217))
     draw.text((rx + 20, y_box + 94), "• 拦截架构：64-bit 原生 WH_KEYBOARD_LL 底层消息链", font=get_font(12, bold=False), fill=(201, 209, 217))
-    draw.text((rx + 20, y_box + 126), "• 系统响应：同等/更高特权级，彻底击穿 UIPI 阻隔！", font=get_font(12, bold=True), fill=(86, 211, 100))
-    draw.text((rx + 20, y_box + 168), "🚀 最终结果：无论前台是什么程序，100% 必定强制响应！", font=get_font(12, bold=True), fill=(63, 185, 80))
-    draw.text((rx + 20, y_box + 210), "全屏合成 + CF_DIB 安全直通 + 3.5s 智能卡片就地批注。", font=get_font(11, bold=False), fill=(139, 148, 158))
+    draw.text((rx + 20, y_box + 126), "• 系统响应：同等/更高特权级，符合 UIPI 消息传递规范", font=get_font(12, bold=True), fill=(86, 211, 100))
+    draw.text((rx + 20, y_box + 168), "🚀 实际表现：在高特权级窗口在前台时热键正常捕获与处理", font=get_font(12, bold=True), fill=(63, 185, 80))
+    draw.text((rx + 20, y_box + 210), "多屏合成 + CF_DIB 剪贴板直通 + 3.5s 悬浮预览与批注。", font=get_font(11, bold=False), fill=(139, 148, 158))
 
     out_path = os.path.join(ASSETS_DIR, "uipi_comparison.png")
     img.save(out_path, "PNG")
@@ -227,7 +218,7 @@ def generate_markup_guide():
     f_sub = get_font(13, bold=False)
 
     draw.text((50, 30), "🎨 Full Instant Markup & Annotation Suite (快速批注工具一览)", font=f_head, fill=(240, 246, 252))
-    draw.text((50, 65), "点击右下角浮窗秒级唤起全屏画板，支持 8 种高频生产力标注工具与快捷键", font=f_sub, fill=(139, 148, 158))
+    draw.text((50, 65), "点击右下角浮窗或双击按键调出全屏画板，支持常用标注工具与快捷键", font=f_sub, fill=(139, 148, 158))
 
     tb_w = 980
     tb_h = 55
@@ -261,12 +252,12 @@ def generate_markup_guide():
     draw.text((tx + 12, tb_y + 17), "完成并复制 (Enter) ✔️", font=get_font(11, bold=True), fill=(255, 255, 255))
 
     tool_cards = [
-        ("✂️ 自由裁剪 (Crop)", "拖拽选区裁剪任意感兴趣区域\n周边自动呈现电影级暗化遮罩"),
-        ("➡️ 360° 全向箭头 (Arrow)", "修复了传统对角线失真\n起点指向终点，精准指示关键步骤"),
-        ("🔲 隐私马赛克 (Mosaic)", "一键框选敏感密码与隐私数据\n智能像素化模糊，安全分享无忧"),
-        ("🔤 气泡文字 (Text)", "点击画板即刻输入文字\n自动包裹高对比度半透明气泡底衬"),
-        ("✏️ 画笔 Path 缓存加速", "高性能贝塞尔曲线缓存\n高刷游戏鼠标快速涂鸦 0 掉帧"),
-        ("⚡ 快捷键闭环", "Ctrl+Z 随时撤销 / Esc 退出\nEnter 重新写入剪贴板并覆盖保存")
+        ("✂️ 选区裁剪 (Crop)", "拖拽选区裁剪感兴趣区域\n未选区域自动呈现暗化遮罩"),
+        ("➡️ 矢量箭头 (Arrow)", "基于起终点坐标精确计算\n沿方向绘制无畸变箭头"),
+        ("🔲 隐私马赛克 (Mosaic)", "选定敏感文本或信息区域\n自动执行像素化模糊脱敏处理"),
+        ("🔤 气泡文字 (Text)", "点击画板输入批注文字\n附带半透明背景衬底提高对比度"),
+        ("✏️ 曲线缓存加速 (Pen)", "基于 QPainterPath 路径缓存\n降低高频鼠标移动重绘开销"),
+        ("⚡ 快捷键支持", "Ctrl+Z 撤销历史 / Esc 退出\nEnter 合并图层并重新写入剪贴板")
     ]
 
     col_w = 340
