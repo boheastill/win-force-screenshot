@@ -120,3 +120,7 @@ cd win-force-screenshot
 
 ## 📄 License
 Released under the [MIT License](LICENSE) © 2026 [boheastill](https://github.com/boheastill).
+
+---
+
+**Author**: [Bohea](https://boheastill.com) — independent industrial software engineer (Shenzhen). Operator HMIs · device integration · machine data into your customer's ERP. More runnable demos & engineering notes on the site.
