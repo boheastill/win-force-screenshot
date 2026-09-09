@@ -24,7 +24,7 @@ from PIL import Image, ImageGrab
 from PyQt6 import QtWidgets, QtCore, QtGui
 from PyQt6.QtCore import (
     Qt, QPoint, QRect, QRectF, QSize, pyqtSignal, QObject, QTimer, 
-    QPropertyAnimation, QEasingCurve
+    QPropertyAnimation, QEasingCurve, QThread
 )
 from PyQt6.QtGui import (
     QPainter, QPen, QColor, QBrush, QPixmap, QImage, QFont, 
@@ -79,7 +79,12 @@ os.makedirs(PICTURES_DIR, exist_ok=True)
 def log(msg):
     time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     formatted = f"[{time_str}] {msg}"
-    print(formatted, flush=True)
+    # 控制台输出永远不能影响业务主流程（GBK 控制台无法编码 emoji、
+    # pythonw 下 stdout 为 None 等场景都必须静默降级为仅写文件日志）
+    try:
+        print(formatted, flush=True)
+    except Exception:
+        pass
     try:
         with open(LOG_FILE, 'a', encoding='utf-8') as f:
             f.write(formatted + '\n')
@@ -138,6 +143,25 @@ if IS_WINDOWS:
     user32.SetWindowLongW.argtypes = [HWND, ctypes.c_int, wintypes.LONG]
     user32.SetWindowLongW.restype = wintypes.LONG
 
+    # 剪贴板 API 必须显式声明 64 位签名：ctypes 未声明 restype 时默认 c_int，
+    # 会把 64 位 HGLOBAL/HANDLE 指针截断成 32 位，导致 GlobalLock/
+    # SetClipboardData 收到无效句柄而失败（剪贴板已被 EmptyClipboard 清空，
+    # 新数据却写不进去，表现为“截图成功但无法粘贴”）。
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -148,53 +172,105 @@ if IS_WINDOWS:
 
 clipboard_lock = threading.Lock()
 
-def copy_image_to_clipboard(image):
-    if IS_WINDOWS:
-        output = io.BytesIO()
-        if image.mode in ('RGBA', 'LA'):
-            bg = Image.new('RGB', image.size, (255, 255, 255))
-            bg.paste(image, mask=image.split()[-1])
-            bg.save(output, 'BMP')
-        else:
-            image.convert('RGB').save(output, 'BMP')
-            
-        bmp_data = output.getvalue()[14:]
-        output.close()
-
-        GMEM_MOVEABLE = 0x0002
-        CF_DIB = 8
-
-        with clipboard_lock:
-            for attempt in range(5):
-                opened = False
-                try:
-                    if user32.OpenClipboard(0):
-                        opened = True
-                        user32.EmptyClipboard()
-                        h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bmp_data))
-                        if h_mem:
-                            p_mem = kernel32.GlobalLock(h_mem)
-                            ctypes.memmove(p_mem, bmp_data, len(bmp_data))
-                            kernel32.GlobalUnlock(h_mem)
-                            user32.SetClipboardData(CF_DIB, h_mem)
-                            return True
-                except Exception:
-                    time.sleep(0.04 * (attempt + 1))
-                finally:
-                    if opened:
-                        try:
-                            user32.CloseClipboard()
-                        except Exception:
-                            pass
+def _is_qt_gui_thread():
+    """Qt 剪贴板只允许在 QApplication 主线程操作；工作线程必须走 Win32 直写。"""
+    try:
+        app_inst = QApplication.instance()
+        return bool(app_inst) and QThread.currentThread() is app_inst.thread()
+    except Exception:
         return False
-    else:
+
+def copy_image_to_clipboard(image):
+    # 1. GUI 主线程优先用 Qt 剪贴板（格式支持完备、HighDPI 集成好）。
+    #    键盘钩子触发的截图在 daemon 工作线程执行，跨线程调用 Qt 剪贴板
+    #    不被支持，直接跳过，交给下面的 Win32 路径。
+    try:
+        if _is_qt_gui_thread():
+            app_inst = QApplication.instance()
+            cb = app_inst.clipboard()
+            if cb:
+                pixmap = pil_to_qpixmap(image, target_dpr=1.0)
+                cb.setPixmap(pixmap)
+    except Exception as e:
+        log(f"Qt 写入剪贴板异常: {e}")
+
+    # 2. Windows 下通过 Win32 CF_DIB 直写系统剪贴板，保证工作线程也可靠。
+    if IS_WINDOWS:
         try:
-            pixmap = pil_to_qpixmap(image)
-            QApplication.clipboard().setPixmap(pixmap)
-            return True
-        except Exception as e:
-            log(f"Linux 写入剪贴板异常: {e}")
+            output = io.BytesIO()
+            if image.mode in ('RGBA', 'LA'):
+                bg = Image.new('RGB', image.size, (255, 255, 255))
+                bg.paste(image, mask=image.split()[-1])
+                bg.save(output, 'BMP')
+            else:
+                image.convert('RGB').save(output, 'BMP')
+
+            bmp_data = output.getvalue()[14:]  # 去掉 14 字节 BITMAPFILEHEADER，保留 DIB
+            output.close()
+
+            GMEM_MOVEABLE = 0x0002
+            CF_DIB = 8
+
+            with clipboard_lock:
+                for attempt in range(5):
+                    opened = False
+                    h_mem = None
+                    try:
+                        if not user32.OpenClipboard(None):
+                            raise OSError(f"OpenClipboard 失败，错误码 {kernel32.GetLastError()}")
+                        opened = True
+                        if not user32.EmptyClipboard():
+                            raise OSError(f"EmptyClipboard 失败，错误码 {kernel32.GetLastError()}")
+
+                        h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(bmp_data))
+                        if not h_mem:
+                            raise OSError(f"GlobalAlloc 分配 {len(bmp_data)} 字节失败")
+                        p_mem = kernel32.GlobalLock(h_mem)
+                        if not p_mem:
+                            raise OSError("GlobalLock 失败")
+                        ctypes.memmove(p_mem, bmp_data, len(bmp_data))
+                        kernel32.GlobalUnlock(h_mem)
+
+                        if not user32.SetClipboardData(CF_DIB, h_mem):
+                            # 写入失败时系统不接管内存，手动释放防止泄漏
+                            kernel32.GlobalFree(h_mem)
+                            h_mem = None
+                            raise OSError(f"SetClipboardData 失败，错误码 {kernel32.GetLastError()}")
+                        # 成功后内存所有权已移交给剪贴板系统，不能再释放
+                        h_mem = None
+                        log("📋 剪贴板写入成功 (CF_DIB)")
+                        return True
+                    except OSError as e:
+                        if h_mem:
+                            try:
+                                kernel32.GlobalFree(h_mem)
+                            except Exception:
+                                pass
+                        log(f"⚠️ Win32 剪贴板写入第 {attempt + 1}/5 次失败: {e}")
+                        time.sleep(0.04 * (attempt + 1))
+                    finally:
+                        if opened:
+                            try:
+                                user32.CloseClipboard()
+                            except Exception:
+                                pass
             return False
+        except Exception as e:
+            log(f"Win32 写入剪贴板异常: {e}")
+            return False
+    elif IS_LINUX:
+        # 如果是在 WSL 环境运行，尝试将图像同步给宿主 Windows 剪贴板
+        if os.path.exists("/mnt/c/Windows/System32/clip.exe") or os.path.exists("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"):
+            try:
+                import subprocess, tempfile
+                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+                    tmp_name = tmp.name
+                    image.save(tmp_name, 'PNG')
+                ps_script = f"Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetImage([System.Drawing.Image]::FromFile('{tmp_name}'))"
+                subprocess.Popen(["/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-Command", ps_script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                log(f"WSL 宿主剪贴板同步异常: {e}")
+    return True
 
 def pil_to_qpixmap(pil_image, target_dpr=1.0):
     if pil_image.mode != "RGBA":
@@ -442,9 +518,9 @@ class AnnotationItem:
         self.type = itype
         self.color = color
         self.width = width
-        self.rect = QRect()
-        self.start_point = QPoint()
-        self.end_point = QPoint()
+        self.rect = QRectF()
+        self.start_point = QPointF()
+        self.end_point = QPointF()
         self.points = []
         self.cached_path = QPainterPath()
         self.text = ""
@@ -465,13 +541,53 @@ class EditorCanvas(QWidget):
         
         self.history = []
         self.drawing = False
-        self.start_pos = QPoint()
-        self.current_pos = QPoint()
+        self.start_pos = QPointF()
+        self.current_pos = QPointF()
         self.current_item = None
         
-        self.crop_rect = QRect(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
+        # 视口变换与缩放参数 (支持高分屏自适应及滚轮缩放)
+        self.scale_factor = 1.0
+        self.offset_x = 0.0
+        self.offset_y = 0.0
+        self.is_panning = False
+        self.pan_start_pos = QPointF()
+
+        self.crop_rect = QRectF(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self._init_fit_scale()
+
+    def _init_fit_scale(self):
+        # 初始让图片按窗口大小自适应居中充满
+        QTimer.singleShot(10, self.fit_to_window)
+
+    def fit_to_window(self):
+        if self.width() <= 0 or self.height() <= 0 or self.original_pixmap.isNull():
+            return
+        sx = self.width() / max(1, self.original_pixmap.width())
+        sy = self.height() / max(1, self.original_pixmap.height())
+        self.scale_factor = min(sx, sy)
+        self.offset_x = (self.width() - self.original_pixmap.width() * self.scale_factor) / 2.0
+        self.offset_y = (self.height() - self.original_pixmap.height() * self.scale_factor) / 2.0
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_to_window()
+
+    def widget_to_img_coords(self, pt):
+        """将控件屏幕坐标转换为原图像素坐标"""
+        if self.scale_factor <= 0:
+            return QPointF(0, 0)
+        img_x = (pt.x() - self.offset_x) / self.scale_factor
+        img_y = (pt.y() - self.offset_y) / self.scale_factor
+        return QPointF(img_x, img_y)
+
+    def img_to_widget_coords(self, pt):
+        """将原图像素坐标转换为控件屏幕坐标"""
+        wx = pt.x() * self.scale_factor + self.offset_x
+        wy = pt.y() * self.scale_factor + self.offset_y
+        return QPointF(wx, wy)
 
     def set_tool(self, tool_name):
         self.current_tool = tool_name
@@ -482,17 +598,41 @@ class EditorCanvas(QWidget):
         else:
             self.setCursor(Qt.CursorShape.CrossCursor)
 
+    def wheelEvent(self, event):
+        # 鼠标滚轮缩放支持
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        zoom = 1.15 if delta > 0 else 0.85
+        old_scale = self.scale_factor
+        new_scale = max(0.1, min(10.0, self.scale_factor * zoom))
+        
+        # 以鼠标当前点为中心缩放
+        mouse_pos = event.position()
+        self.offset_x = mouse_pos.x() - (mouse_pos.x() - self.offset_x) * (new_scale / old_scale)
+        self.offset_y = mouse_pos.y() - (mouse_pos.y() - self.offset_y) * (new_scale / old_scale)
+        self.scale_factor = new_scale
+        self.update()
+
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            # 右键拖动画布
+            self.is_panning = True
+            self.pan_start_pos = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+
         if event.button() == Qt.MouseButton.LeftButton:
             self.drawing = True
-            self.start_pos = event.pos()
-            self.current_pos = event.pos()
+            img_pt = self.widget_to_img_coords(event.position())
+            self.start_pos = img_pt
+            self.current_pos = img_pt
 
             if self.current_tool == 'crop':
-                self.crop_rect = QRect(self.start_pos, self.current_pos).normalized()
+                self.crop_rect = QRectF(self.start_pos, self.current_pos).normalized()
             elif self.current_tool in ('rect', 'ellipse', 'mosaic'):
                 self.current_item = AnnotationItem(self.current_tool, self.current_color, self.current_stroke)
-                self.current_item.rect = QRect(self.start_pos, self.current_pos).normalized()
+                self.current_item.rect = QRectF(self.start_pos, self.current_pos).normalized()
             elif self.current_tool == 'arrow':
                 self.current_item = AnnotationItem('arrow', self.current_color, self.current_stroke)
                 self.current_item.start_point = self.start_pos
@@ -502,39 +642,54 @@ class EditorCanvas(QWidget):
                 self.current_item.points = [self.start_pos]
                 self.current_item.cached_path.moveTo(self.start_pos.x(), self.start_pos.y())
             elif self.current_tool == 'text':
-                self.prompt_add_text(event.pos())
+                self.prompt_add_text(img_pt)
                 self.drawing = False
             self.update()
 
     def mouseMoveEvent(self, event):
+        if self.is_panning:
+            delta = event.position() - self.pan_start_pos
+            self.pan_start_pos = event.position()
+            self.offset_x += delta.x()
+            self.offset_y += delta.y()
+            self.update()
+            return
+
         if self.drawing:
-            self.current_pos = event.pos()
+            img_pt = self.widget_to_img_coords(event.position())
+            self.current_pos = img_pt
             if self.current_tool == 'crop':
-                self.crop_rect = QRect(self.start_pos, self.current_pos).normalized()
+                self.crop_rect = QRectF(self.start_pos, self.current_pos).normalized()
             elif self.current_tool in ('rect', 'ellipse', 'mosaic'):
                 if self.current_item:
-                    self.current_item.rect = QRect(self.start_pos, self.current_pos).normalized()
+                    self.current_item.rect = QRectF(self.start_pos, self.current_pos).normalized()
             elif self.current_tool == 'arrow':
                 if self.current_item:
                     self.current_item.start_point = self.start_pos
                     self.current_item.end_point = self.current_pos
             elif self.current_tool == 'pen':
                 if self.current_item:
-                    self.current_item.points.append(event.pos())
-                    self.current_item.cached_path.lineTo(event.pos().x(), event.pos().y())
+                    self.current_item.points.append(img_pt)
+                    self.current_item.cached_path.lineTo(img_pt.x(), img_pt.y())
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton and self.is_panning:
+            self.is_panning = False
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+
         if event.button() == Qt.MouseButton.LeftButton and self.drawing:
             self.drawing = False
-            self.current_pos = event.pos()
+            img_pt = self.widget_to_img_coords(event.position())
+            self.current_pos = img_pt
 
             if self.current_tool == 'crop':
-                self.crop_rect = QRect(self.start_pos, self.current_pos).normalized()
+                self.crop_rect = QRectF(self.start_pos, self.current_pos).normalized()
                 if self.crop_rect.width() < 10 or self.crop_rect.height() < 10:
-                    self.crop_rect = QRect(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
+                    self.crop_rect = QRectF(0, 0, self.original_pixmap.width(), self.original_pixmap.height())
             elif self.current_tool == 'mosaic' and self.current_item:
-                bounded_rect = self.current_item.rect.intersected(self.original_pixmap.rect())
+                bounded_rect = self.current_item.rect.intersected(QRectF(0, 0, self.original_pixmap.width(), self.original_pixmap.height())).toRect()
                 if bounded_rect.width() > 4 and bounded_rect.height() > 4:
                     sub_img = self.original_pixmap.copy(bounded_rect)
                     scaled_down = sub_img.scaled(
@@ -543,7 +698,7 @@ class EditorCanvas(QWidget):
                         Qt.AspectRatioMode.IgnoreAspectRatio,
                         Qt.TransformationMode.FastTransformation
                     )
-                    self.current_item.rect = bounded_rect
+                    self.current_item.rect = QRectF(bounded_rect)
                     self.current_item.mosaic_pixmap = scaled_down.scaled(
                         sub_img.size(),
                         Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -593,26 +748,40 @@ class EditorCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
+        # 绘制深色棋盘背景
+        painter.fillRect(self.rect(), QColor(20, 20, 24))
+
+        # 进入原图像素坐标系进行精确缩放绘制
+        painter.save()
+        painter.translate(self.offset_x, self.offset_y)
+        painter.scale(self.scale_factor, self.scale_factor)
+
+        # 1. 绘制原图
         painter.drawPixmap(0, 0, self.original_pixmap)
 
+        # 2. 绘制标注历史
         for item in self.history:
             self.render_item(painter, item)
 
+        # 3. 绘制正在绘制的图元
         if self.drawing and self.current_item:
             self.render_item(painter, self.current_item)
 
-        if self.current_tool == 'crop' or (self.crop_rect.size() != self.original_pixmap.size()):
-            overlay_color = QColor(0, 0, 0, 130)
-            w, h = self.original_pixmap.width(), self.original_pixmap.height()
+        # 4. 绘制裁剪半透明遮罩与框线
+        if self.current_tool == 'crop' or (self.crop_rect.size() != QSizeF(self.original_pixmap.size())):
+            overlay_color = QColor(0, 0, 0, 150)
+            w, h = float(self.original_pixmap.width()), float(self.original_pixmap.height())
             cr = self.crop_rect
-            painter.fillRect(0, 0, w, cr.top(), overlay_color)
-            painter.fillRect(0, cr.bottom(), w, h - cr.bottom(), overlay_color)
-            painter.fillRect(0, cr.top(), cr.left(), cr.height(), overlay_color)
-            painter.fillRect(cr.right(), cr.top(), w - cr.right(), cr.height(), overlay_color)
+            painter.fillRect(QRectF(0, 0, w, cr.top()), overlay_color)
+            painter.fillRect(QRectF(0, cr.bottom(), w, h - cr.bottom()), overlay_color)
+            painter.fillRect(QRectF(0, cr.top(), cr.left(), cr.height()), overlay_color)
+            painter.fillRect(QRectF(cr.right(), cr.top(), w - cr.right(), cr.height()), overlay_color)
 
-            pen = QPen(QColor(0, 160, 255), 2, Qt.PenStyle.DashLine)
+            pen = QPen(QColor(0, 160, 255), 2.0 / self.scale_factor, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawRect(cr)
+
+        painter.restore()
 
     def render_item(self, painter, item):
         pen = QPen(item.color, item.width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
@@ -629,7 +798,7 @@ class EditorCanvas(QWidget):
             painter.drawPath(item.cached_path)
         elif item.type == 'mosaic':
             if item.mosaic_pixmap:
-                painter.drawPixmap(item.rect.topLeft(), item.mosaic_pixmap)
+                painter.drawPixmap(item.rect.topLeft().toPoint(), item.mosaic_pixmap)
             else:
                 painter.drawRect(item.rect)
         elif item.type == 'text':
@@ -639,12 +808,12 @@ class EditorCanvas(QWidget):
             fm = painter.fontMetrics()
             tw = fm.horizontalAdvance(item.text)
             th = fm.height()
-            bg_rect = QRect(pos.x() - 4, pos.y() - fm.ascent() - 2, tw + 8, th + 4)
+            bg_rect = QRectF(pos.x() - 4, pos.y() - fm.ascent() - 2, tw + 8, th + 4)
             painter.fillRect(bg_rect, QColor(0, 0, 0, 180))
             painter.setPen(QPen(item.color, 1))
             painter.drawRoundedRect(bg_rect, 3, 3)
             painter.setPen(QPen(QColor(255, 255, 255)))
-            painter.drawText(pos.x(), pos.y(), item.text)
+            painter.drawText(QPointF(pos.x(), pos.y()), item.text)
 
     def draw_arrow(self, painter, p1, p2, width, color):
         dx = p2.x() - p1.x()
@@ -659,16 +828,16 @@ class EditorCanvas(QWidget):
         painter.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawLine(p1, p2)
 
-        p_left = QPoint(
-            int(p2.x() - arrow_size * math.cos(angle - math.pi / 6)),
-            int(p2.y() - arrow_size * math.sin(angle - math.pi / 6))
+        p_left = QPointF(
+            p2.x() - arrow_size * math.cos(angle - math.pi / 6),
+            p2.y() - arrow_size * math.sin(angle - math.pi / 6)
         )
-        p_right = QPoint(
-            int(p2.x() - arrow_size * math.cos(angle + math.pi / 6)),
-            int(p2.y() - arrow_size * math.sin(angle + math.pi / 6))
+        p_right = QPointF(
+            p2.x() - arrow_size * math.cos(angle + math.pi / 6),
+            p2.y() - arrow_size * math.sin(angle + math.pi / 6)
         )
         
-        arrow_head = QPolygonF([QPoint(p2.x(), p2.y()), p_left, p_right])
+        arrow_head = QPolygonF([QPointF(p2.x(), p2.y()), p_left, p_right])
         painter.setBrush(QBrush(color))
         painter.drawPolygon(arrow_head)
 
@@ -686,7 +855,7 @@ class EditorCanvas(QWidget):
             self.render_item(painter, item)
         painter.end()
 
-        cr = self.crop_rect.intersected(QRect(0, 0, final_pixmap.width(), final_pixmap.height()))
+        cr = self.crop_rect.toRect().intersected(QRect(0, 0, final_pixmap.width(), final_pixmap.height()))
         if cr.width() > 10 and cr.height() > 10:
             final_pixmap = final_pixmap.copy(cr)
 
