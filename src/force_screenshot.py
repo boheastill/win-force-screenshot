@@ -55,7 +55,12 @@ IS_LINUX = sys.platform.startswith('linux')
 # -------------------------------------------------------------
 # 1. 基础配置与持久化
 # -------------------------------------------------------------
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# 单文件打包（PyInstaller onefile）运行时，__file__ 指向临时解包目录（_MEIxxxx），
+# 配置与日志写在那里会在退出时被清掉；冻结运行时要改用 exe 自身所在目录。
+if getattr(sys, 'frozen', False):
+    APP_DIR = os.path.dirname(sys.executable)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(APP_DIR, 'config.json')
 LOG_FILE = os.path.join(APP_DIR, 'force_screenshot.log')
 
