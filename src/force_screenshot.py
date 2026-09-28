@@ -18,13 +18,15 @@ import json
 import time
 import math
 import threading
+import traceback
+import functools
 from datetime import datetime
 from PIL import Image, ImageGrab
 
 from PyQt6 import QtWidgets, QtCore, QtGui
 from PyQt6.QtCore import (
-    Qt, QPoint, QRect, QRectF, QSize, pyqtSignal, QObject, QTimer, 
-    QPropertyAnimation, QEasingCurve, QThread
+    Qt, QPoint, QRect, QRectF, QSize, QSizeF, QPointF, pyqtSignal, QObject, QTimer, 
+    QPropertyAnimation, QEasingCurve, QThread, QParallelAnimationGroup
 )
 from PyQt6.QtGui import (
     QPainter, QPen, QColor, QBrush, QPixmap, QImage, QFont, 
@@ -50,6 +52,7 @@ DEFAULT_CONFIG = {
     "exclusive_swallow_key": True,   # 独占拦截按键 (避免与其他截图程序并发冲突)
     "enable_double_click_edit": True,# 双击 PrintScreen 打开全屏批注画板
     "enable_screen_flash": True,     # 截屏时触发屏幕微闪反馈
+    "notify_tray": True,             # 截屏后弹一条系统托盘气泡通知
     "play_sound": True,              # 是否播放提示音
     "toast_duration_ms": 3500,       # 悬浮预览停留毫秒数
     "pictures_dir": os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Pictures', 'Screenshots')
@@ -90,6 +93,55 @@ def log(msg):
             f.write(formatted + '\n')
     except Exception:
         pass
+
+def qt_safe(func):
+    """给 Qt 重写的事件/绘制方法加护栏。
+
+    PyQt 里一旦有异常逃出 reimplemented virtual（paintEvent/mouseEvent/...），
+    PyQt 会直接 abort 整个进程（Windows 上就是 Qt6Core 0xC0000409），
+    而 pythonw.exe 下连 stderr 都没有：现场表现为「托盘图标服务静默消失」。
+    包一层以后异常只会写进日志文件，服务继续存活。
+    """
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return func(self, *args, **kwargs)
+        except Exception:
+            log(f"⚠️ {type(self).__name__}.{func.__name__} 异常（已捕获，不影响服务存活）:\n{traceback.format_exc()}")
+            return None
+    return wrapper
+
+
+def install_crash_logging():
+    """把 stdout/stderr（含 C 层 fd 2）接到日志文件，让 pythonw 下的崩溃留下现场。"""
+    try:
+        stream = open(LOG_FILE, 'a', encoding='utf-8', buffering=1)
+        # stdout 直接丢弃：log() 自己会写日志文件，若把 stdout 也接到日志会造成每行重复
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, 'w')
+        if sys.stderr is None:
+            sys.stderr = stream
+    except Exception:
+        pass
+    if IS_WINDOWS:
+        try:
+            fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            os.dup2(fd, 2)
+            os.close(fd)
+        except Exception:
+            pass
+
+    def _hook(exc_type, exc_value, exc_tb):
+        log("❌ 未捕获异常:\n" + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+
+    sys.excepthook = _hook
+    try:
+        threading.excepthook = lambda args: log(
+            f"❌ 线程 {args.thread and args.thread.name} 未捕获异常:\n"
+            + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+    except Exception:
+        pass
+
 
 def play_feedback_sound():
     if not CURRENT_CONFIG.get("play_sound", True):
@@ -318,53 +370,95 @@ def create_app_icon():
 # 3. 毫秒级全屏微闪正反馈 (Screen Flash Feedback)
 # -------------------------------------------------------------
 class ScreenFlashOverlay(QWidget):
+    """快门微闪：全屏 90ms 视觉确认。
+
+    生命周期由 ScreenshotCoordinator 统一持有（active_overlays），
+    刻意不加 WA_DeleteOnClose、也不依赖 Python 引用计数回收，
+    避免 QWidget 被 GC 提前析构（历史上这一步会把 Qt 窗口状态搞坏，
+    最终以 Qt6Core 0xC0000409 静默中止整个进程）。
+    """
+
+    FLASH_MS = 90
+
     def __init__(self, target_screen=None):
         super().__init__()
         self.target_screen = target_screen or QApplication.primaryScreen()
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint | 
-            Qt.WindowType.WindowStaysOnTopHint | 
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        
-        self.setGeometry(self.target_screen.geometry())
-        self.setStyleSheet("background-color: rgba(255, 255, 255, 180);")
 
-        self.anim = QPropertyAnimation(self, b"windowOpacity")
-        self.anim.setDuration(120)
-        self.anim.setStartValue(1.0)
-        self.anim.setEndValue(0.0)
-        self.anim.setEasingCurve(QEasingCurve.Type.OutQuad)
-        self.anim.finished.connect(self.close)
-        self.anim.start()
+        self.setGeometry(self.target_screen.geometry())
+
+        # 注意：不能只靠 setStyleSheet 画背景。QWidget 的【子类】不设
+        # WA_StyledBackground 时，Qt 根本不会绘制样式表背景（原始版本就是这么写的，
+        # 结果微闪窗口一直是个完全透明的空窗口——用户看到的“什么反馈都没有”）。
+        # 这里直接用 paintEvent 填充，不依赖样式表语义。
+        self.anim = None
+
+    def paintEvent(self, event):
+        try:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), QColor(255, 255, 255, 180))
+        except Exception as e:
+            log(f"⚠️ 屏幕微闪绘制异常: {e}")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.anim is not None:
+            return
+        try:
+            self.anim = QPropertyAnimation(self, b"windowOpacity")
+            self.anim.setDuration(self.FLASH_MS)
+            self.anim.setStartValue(1.0)
+            self.anim.setEndValue(0.0)
+            self.anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+            self.anim.finished.connect(self.close)
+            self.anim.start()
+        except Exception as e:
+            log(f"⚠️ 屏幕微闪动画异常: {e}")
+            self.close()
 
 # -------------------------------------------------------------
 # 4. 现代化浮动预览 Toast 卡片
 # -------------------------------------------------------------
 class ToastPreviewWindow(QWidget):
+    """截屏成功确认弹窗（屏幕顶部居中，带缩略图，可点击进入二次编辑批注）。
+
+    两条硬约束都来自踩过的坑：
+    1. 不使用 WA_DeleteOnClose：窗口生命周期交回 ScreenshotCoordinator 显式管理。
+       Python GC 与 Qt 同时析构同一个 QWidget 会让进程以 Qt6Core 0xC0000409 静默中止，
+       表现为「服务突然消失，之后按 PrtSc 永远没反应」。
+    2. 淡入/滑入动画在 showEvent 里启动：动画若跑在窗口 mapped 之前，
+       opacity 会停在 0（Qt 认为 visible=True，屏幕上什么都没有，等于静默）。
+    """
+
     request_edit = pyqtSignal(str, object)
+
+    WIDTH = 760
+    HEIGHT = 138
 
     def __init__(self, file_path, pil_img, parent=None):
         super().__init__(parent)
         self.file_path = file_path
         self.pil_img = pil_img
         self.pixmap = pil_to_qpixmap(pil_img)
-        
+        self._anim_done = False
+
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint | 
-            Qt.WindowType.WindowStaysOnTopHint | 
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.init_ui()
-        self.init_position_and_animation()
         if IS_WINDOWS:
             self._apply_win32_no_activate()
 
@@ -375,94 +469,104 @@ class ToastPreviewWindow(QWidget):
             WS_EX_NOACTIVATE = 0x08000000
             WS_EX_TOOLWINDOW = 0x00000080
             WS_EX_TOPMOST    = 0x00000008
-            
+
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             user32.SetWindowLongW(
-                hwnd, GWL_EXSTYLE, 
+                hwnd, GWL_EXSTYLE,
                 ex_style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
             )
         except Exception:
             pass
 
     def init_ui(self):
-        self.setFixedSize(300, 190)
-        
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(8, 8, 8, 8)
-        
+        main_layout.setContentsMargins(10, 10, 10, 10)
+
         self.card = QWidget(self)
         self.card.setObjectName("card")
         self.card.setStyleSheet("""
             #card {
-                background: rgba(22, 24, 30, 0.96);
-                border: 1.5px solid rgba(0, 150, 255, 0.5);
-                border-radius: 12px;
+                background: rgba(22, 24, 30, 0.97);
+                border: 1.5px solid rgba(0, 150, 255, 0.55);
+                border-radius: 14px;
             }
             #card:hover {
-                border: 1.5px solid rgba(0, 200, 255, 0.9);
-                background: rgba(28, 32, 40, 0.98);
+                border: 1.5px solid rgba(0, 200, 255, 0.95);
+                background: rgba(28, 32, 40, 0.99);
             }
         """)
-        
+
         shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(24)
-        shadow.setColor(QColor(0, 0, 0, 180))
-        shadow.setOffset(0, 4)
+        shadow.setBlurRadius(28)
+        shadow.setColor(QColor(0, 0, 0, 190))
+        shadow.setOffset(0, 5)
         self.card.setGraphicsEffect(shadow)
 
-        card_layout = QVBoxLayout(self.card)
-        card_layout.setContentsMargins(12, 10, 12, 10)
-        card_layout.setSpacing(6)
+        card_layout = QHBoxLayout(self.card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(14)
+
+        self.lbl_thumb = QLabel(self.card)
+        self.lbl_thumb.setFixedSize(168, 104)
+        self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_thumb.setStyleSheet(
+            "background: #0d0f13; border-radius: 8px; border: 1px solid #2a2f3a;")
+        self.lbl_thumb.setPixmap(self.pixmap.scaled(
+            164, 100,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation
+        ))
+        card_layout.addWidget(self.lbl_thumb)
+
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 2, 0, 2)
+        text_layout.setSpacing(5)
 
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
-        
-        lbl_badge = QLabel("📸 已截屏并写入剪贴板", self.card)
-        lbl_badge.setStyleSheet("color: #34c759; font-weight: bold; font-size: 13px;")
-        
+        header_layout.setSpacing(8)
+        lbl_badge = QLabel("✅ 截屏成功", self.card)
+        lbl_badge.setStyleSheet("color: #34c759; font-weight: bold; font-size: 19px;")
+        header_layout.addWidget(lbl_badge)
+        header_layout.addStretch()
+
         btn_close = QPushButton("✕", self.card)
-        btn_close.setFixedSize(20, 20)
+        btn_close.setFixedSize(22, 22)
         btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_close.setStyleSheet("""
             QPushButton {
                 color: #888;
                 background: transparent;
                 border: none;
-                font-size: 13px;
+                font-size: 14px;
                 font-weight: bold;
             }
             QPushButton:hover {
                 color: #fff;
                 background: rgba(255,255,255,0.15);
-                border-radius: 10px;
+                border-radius: 11px;
             }
         """)
         btn_close.clicked.connect(self.close_smoothly)
-
-        header_layout.addWidget(lbl_badge)
-        header_layout.addStretch()
         header_layout.addWidget(btn_close)
-        card_layout.addLayout(header_layout)
+        text_layout.addLayout(header_layout)
 
-        self.lbl_thumb = QLabel(self.card)
-        self.lbl_thumb.setFixedHeight(110)
-        self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.lbl_thumb.setStyleSheet("background: #111; border-radius: 6px; border: 1px solid #333;")
-        
-        scaled_thumb = self.pixmap.scaled(
-            255, 110, 
-            Qt.AspectRatioMode.KeepAspectRatio, 
-            Qt.TransformationMode.SmoothTransformation
-        )
-        self.lbl_thumb.setPixmap(scaled_thumb)
-        card_layout.addWidget(self.lbl_thumb)
+        lbl_sub = QLabel("已复制到剪贴板 · 已存盘至 Pictures\\Screenshots", self.card)
+        lbl_sub.setStyleSheet("color: #d3d8e0; font-size: 12.5px;")
+        text_layout.addWidget(lbl_sub)
 
-        lbl_tip = QLabel("点击卡片二次编辑 · (双击 PrtScn 进入画板) ✏️", self.card)
-        lbl_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_tip.setStyleSheet("color: #00b4d8; font-size: 11px; font-weight: 500;")
-        card_layout.addWidget(lbl_tip)
+        lbl_file = QLabel(os.path.basename(self.file_path), self.card)
+        lbl_file.setStyleSheet("color: #7f8794; font-size: 11px;")
+        text_layout.addWidget(lbl_file)
 
+        text_layout.addStretch()
+        lbl_tip = QLabel("单击此卡片继续批注 · 双击 PrtScn 直接开画板", self.card)
+        lbl_tip.setStyleSheet("color: #00b4d8; font-size: 11.5px; font-weight: 500;")
+        text_layout.addWidget(lbl_tip)
+
+        card_layout.addLayout(text_layout, 1)
         main_layout.addWidget(self.card)
 
         duration = CURRENT_CONFIG.get("toast_duration_ms", 3500)
@@ -471,21 +575,36 @@ class ToastPreviewWindow(QWidget):
         self.auto_close_timer.timeout.connect(self.close_smoothly)
         self.auto_close_timer.start(duration)
 
-    def init_position_and_animation(self):
-        cursor_pos = QCursor.pos()
-        screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-        
-        x = screen_geo.right() - self.width() - 20
-        y = screen_geo.bottom() - self.height() - 20
-        self.move(x, y)
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._anim_done:
+            return
+        self._anim_done = True
+        try:
+            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            geo = screen.availableGeometry()
+            x = geo.left() + (geo.width() - self.width()) // 2
+            y = geo.top() + 64
 
-        self.anim = QPropertyAnimation(self, b"windowOpacity")
-        self.anim.setDuration(180)
-        self.anim.setStartValue(0.0)
-        self.anim.setEndValue(1.0)
-        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.anim.start()
+            self.anim = QPropertyAnimation(self, b"windowOpacity")
+            self.anim.setDuration(180)
+            self.anim.setStartValue(0.0)
+            self.anim.setEndValue(1.0)
+            self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+            self.slide = QPropertyAnimation(self, b"pos")
+            self.slide.setDuration(200)
+            self.slide.setStartValue(QPoint(x, y - 18))
+            self.slide.setEndValue(QPoint(x, y))
+            self.slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+            self.anim_group = QParallelAnimationGroup(self)
+            self.anim_group.addAnimation(self.anim)
+            self.anim_group.addAnimation(self.slide)
+            self.anim_group.start()
+        except Exception as e:
+            log(f"⚠️ 截屏确认弹窗动画异常: {e}")
+            self.setWindowOpacity(1.0)
 
     def enterEvent(self, event):
         self.auto_close_timer.stop()
@@ -503,12 +622,19 @@ class ToastPreviewWindow(QWidget):
         super().mousePressEvent(event)
 
     def close_smoothly(self):
-        self.anim_out = QPropertyAnimation(self, b"windowOpacity")
-        self.anim_out.setDuration(200)
-        self.anim_out.setStartValue(self.windowOpacity())
-        self.anim_out.setEndValue(0.0)
-        self.anim_out.finished.connect(self.close)
-        self.anim_out.start()
+        try:
+            self.auto_close_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.anim_out = QPropertyAnimation(self, b"windowOpacity")
+            self.anim_out.setDuration(160)
+            self.anim_out.setStartValue(self.windowOpacity())
+            self.anim_out.setEndValue(0.0)
+            self.anim_out.finished.connect(self.close)
+            self.anim_out.start()
+        except Exception:
+            self.close()
 
 # -------------------------------------------------------------
 # 5. 现代化轻量二次编辑画板 (Full Annotation Suite)
@@ -743,6 +869,7 @@ class EditorCanvas(QWidget):
             self.history.pop()
             self.update()
 
+    @qt_safe
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -996,6 +1123,7 @@ class EditorWindow(QWidget):
     def set_color(self, color):
         self.canvas.current_color = color
 
+    @qt_safe
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.close()
@@ -1027,6 +1155,9 @@ class ScreenshotCoordinator(QObject):
         self.app = app
         self.active_toasts = []
         self.active_editors = []
+        # 微闪层必须在这里强引用住：parentless QWidget 一旦被 Python GC 掉，
+        # SIP 会析构底层 C++ 对象，Qt 窗口状态随之损坏（最终 0xC0000409 中止进程）。
+        self.active_overlays = []
         self.sig_capture_completed.connect(self.on_capture_completed)
         self.init_tray_icon()
 
@@ -1096,6 +1227,12 @@ class ScreenshotCoordinator(QObject):
         self.act_sound.triggered.connect(self.toggle_sound_mode)
         menu.addAction(self.act_sound)
 
+        self.act_notify = QAction("🔔 截屏后系统通知", menu)
+        self.act_notify.setCheckable(True)
+        self.act_notify.setChecked(CURRENT_CONFIG.get("notify_tray", True))
+        self.act_notify.triggered.connect(self.toggle_notify_mode)
+        menu.addAction(self.act_notify)
+
         menu.addSeparator()
 
         act_exit = QAction("🚪 退出服务", menu)
@@ -1131,22 +1268,67 @@ class ScreenshotCoordinator(QObject):
         save_config(CURRENT_CONFIG)
         log(f"⚙️ 截屏提示音已更新为: {checked}")
 
+    def toggle_notify_mode(self, checked):
+        CURRENT_CONFIG["notify_tray"] = checked
+        save_config(CURRENT_CONFIG)
+        log(f"⚙️ 截屏后系统通知已更新为: {checked}")
+
+    @qt_safe
     def on_capture_completed(self, file_path, pil_img, direct_open_editor):
         # 屏幕微闪正反馈
         if CURRENT_CONFIG.get("enable_screen_flash", True):
-            active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
-            flash = ScreenFlashOverlay(active_screen)
-            flash.show()
+            self.show_flash_feedback()
 
         if direct_open_editor:
             self.open_editor_ui(file_path, pil_img)
         else:
             self.show_toast_ui(file_path, pil_img)
+            self.notify_success(file_path)
+
+    def show_flash_feedback(self):
+        try:
+            for old in list(self.active_overlays):
+                try:
+                    old.close()
+                except Exception:
+                    pass
+                old.deleteLater()
+            self.active_overlays.clear()
+
+            active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            flash = ScreenFlashOverlay(active_screen)
+            flash.destroyed.connect(
+                lambda *_: self.active_overlays.remove(flash) if flash in self.active_overlays else None)
+            self.active_overlays.append(flash)
+            flash.show()
+        except Exception as e:
+            log(f"⚠️ 屏幕微闪显示异常: {e}")
+
+    def notify_success(self, file_path):
+        """系统托盘气泡通知：即便确认弹窗被其他全屏程序盖住，也留下一条系统级回执。"""
+        if not CURRENT_CONFIG.get("notify_tray", True):
+            return
+        try:
+            self.tray.showMessage(
+                "✅ 截屏成功",
+                f"已复制到剪贴板并保存:\n{os.path.basename(file_path)}",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000
+            )
+        except Exception as e:
+            log(f"⚠️ 托盘通知失败: {e}")
 
     def show_toast_ui(self, file_path, pil_img):
+        # 批注画板已经开着时不再弹确认卡片：
+        # 双击的两次按键各自走一条工作线程，前一次的确认弹窗可能晚于画板创建落地，
+        # 结果会浮在全屏画板上盖住工具栏（弹窗是 TOPMOST）。
+        if any(e.isVisible() for e in self.active_editors):
+            return
+
         for t in list(self.active_toasts):
             try:
                 t.close()
+                t.deleteLater()
             except Exception:
                 pass
         self.active_toasts.clear()
@@ -1157,10 +1339,12 @@ class ScreenshotCoordinator(QObject):
         self.active_toasts.append(toast)
         toast.show()
 
+    @qt_safe
     def open_editor_ui(self, file_path, pil_img):
         for t in list(self.active_toasts):
             try:
                 t.close()
+                t.deleteLater()
             except Exception:
                 pass
         self.active_toasts.clear()
@@ -1315,7 +1499,9 @@ else:
 
 def main():
     global coordinator
-    
+
+    install_crash_logging()
+
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )

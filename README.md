@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>⚡ High-Integrity Global Screenshot & Lightweight Annotation Suite for Windows & Linux</strong><br>
-  <em>解决高特权级窗口（Administrator / UAC）热键屏蔽问题 · 异步剪贴板与磁盘流水线 · 3.5s 悬浮预览与矢量标注 · 绿色单文件分发</em>
+  <em>解决高特权级窗口（Administrator / UAC）热键屏蔽问题 · 异步剪贴板与磁盘流水线 · 顶部居中确认弹窗与矢量标注 · 绿色单文件分发</em>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 * **🛡️ 默认独占按键拦截 (Exclusive Key Swallow)**：拦截 `VK_SNAPSHOT` 消息，避免与系统自带工具或第三方截屏软件产生并发触发冲突；支持在系统托盘切换为共存放行模式。
 * **⚡ 单击 / 双击双模交互 (Single vs Double Press)**：
-  * **单击 `Print Screen`**：捕获全屏并写入剪贴板 (CF_DIB) 与本地磁盘，触发屏幕微闪反馈与右下角 3.5s 悬浮预览卡片；
+  * **单击 `Print Screen`**：捕获全屏并写入剪贴板 (CF_DIB) 与本地磁盘，随后在**屏幕顶部居中弹出确认弹窗**（含缩略图、已复制/已存盘提示与文件名，可点击进入批注画板），并伴随屏幕微闪与快门提示音；
   * **双击 `Print Screen` (350ms 内)**：直接调出全屏矢量批注工作台（就地进行框选、打码、箭头标注与裁剪）。
 * **✨ 视觉/听觉双重正反馈 (Visual & Auditory Feedback)**：
   * 提供毫秒级全屏微闪 (90ms White Flash) 与系统快门音，在全屏应用或静音环境下提供明确的操作完成确认。
@@ -47,7 +47,7 @@
 ```
 按键触发 (Print Screen)
        │
-       ├─►【单击】──► 写入剪贴板 (CF_DIB) ──► 屏幕微闪确认 ──► 3.5s 悬浮预览卡片 (可点击展开编辑)
+       ├─►【单击】──► 写入剪贴板 (CF_DIB) ──► 屏幕微闪 + 快门音 ──► 顶部居中确认弹窗 (已复制/已存盘 + 缩略图，可点击展开编辑)
        │
        └─►【双击】──► 触发截屏 ──► 【直接调出全屏矢量批注工作台】(框选/裁剪/打码/箭头，按 Enter 覆盖复制)
 ```
@@ -60,7 +60,7 @@
   <img src="assets/markup_toolbar_guide.png" alt="Markup Toolbar Guide" width="100%" />
 </p>
 
-点击右下角卡片或直接双击 `Print Screen` 即可唤起全屏批注画板：
+点击顶部居中确认弹窗或直接双击 `Print Screen` 即可唤起全屏批注画板：
 
 | 工具 | 快捷键 / 操作 | 功能说明 (Features) |
 | :--- | :--- | :--- |
@@ -114,6 +114,7 @@ cd win-force-screenshot
 * **⚡ 双击 PrtScn 直开全屏画板**：开启后双击 Print Screen 直接进入批注画板。
 * **✨ 截屏屏幕微闪正反馈**：开启后截屏触发全屏 90ms 微闪提示。
 * **🔊 快门提示音**：开启/关闭触发时的系统提示音。
+* **🔔 截屏后系统通知**：开启/关闭触发后的系统托盘气泡通知（受 Windows「通知」与专注助手设置影响，若被系统屏蔽则仅确认弹窗生效）。
 * **🚪 退出服务**。
 
 ---
