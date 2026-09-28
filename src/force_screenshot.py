@@ -1,14 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-Universal Global Screenshot & Instant Annotation Suite
-- 默认独占拦截按键 (支持在托盘切换为共存模式)
-- 智能单击 / 双击双模：
-    * 单击 PrintScreen: 写入剪贴板 + 本地存盘 + 屏幕微闪反馈 + 3.5s 悬浮预览卡片
-    * 双击 PrintScreen (350ms 内): 触发截屏并直接调出全屏矢量批注工作台
-- 视觉与听觉反馈：全屏 90ms 微闪提示与系统提示音
-- 64 位 Win32 底层钩子 (WH_KEYBOARD_LL) + 计划任务特权级兼容 (UIPI)
-- 系统托盘驻留控制 (拦截模式、双击画板、提示音、保存目录)
-- Linux X11 & Wayland 平台支持
+Win-Force-Screenshot —— 全局截图 + 即时批注套件（Windows / Linux）
+
+交互：
+    * 单击 PrintScreen: 抓屏 → 剪贴板 (CF_DIB) + 本地存盘
+      → 顶部居中确认弹窗（缩略图 / 文件名 / 可点击进入画板）
+    * 双击 PrintScreen (380ms 内): 直接调出全屏矢量批注工作台
+      （复用上一次抓屏结果，不重复抓屏/存盘）
+
+反馈与稳定性要点：
+    * 快门反馈（微闪 + 提示音）在抓屏完成的瞬间发出，不等剪贴板与存盘；
+      确认弹窗在存盘完成后弹出（分阶段信号 sig_capture_started / sig_capture_completed）。
+    * 所有浮层窗口的生命周期由 ScreenshotCoordinator 强引用管理，
+      不使用 WA_DeleteOnClose，避免 Python GC 与 Qt 同时析构导致进程中止。
+    * Qt 重写的 virtual / 信号槽统一用 qt_safe 包裹：异常只落日志，不 abort 进程。
+    * pythonw 下 stdout/stderr 与 fd 2 接入日志文件，崩溃现场不再丢失。
+
+底层：64 位 Win32 底层键盘钩子 (WH_KEYBOARD_LL) + 计划任务最高权限 (UIPI 穿透)，
+系统托盘驻留控制（独占拦截 / 双击画板 / 微闪 / 提示音 / 系统通知 / 保存目录）。
+
+自检：`python force_screenshot.py --self-test`（不挂钩子，跑一遍完整截图管线并打印耗时）
 """
 
 import os
@@ -25,7 +36,7 @@ from PIL import Image, ImageGrab
 
 from PyQt6 import QtWidgets, QtCore, QtGui
 from PyQt6.QtCore import (
-    Qt, QPoint, QRect, QRectF, QSize, QSizeF, QPointF, pyqtSignal, QObject, QTimer, 
+    Qt, QPoint, QRect, QRectF, QSizeF, QPointF, pyqtSignal, QObject, QTimer, 
     QPropertyAnimation, QEasingCurve, QThread, QParallelAnimationGroup
 )
 from PyQt6.QtGui import (
@@ -54,7 +65,8 @@ DEFAULT_CONFIG = {
     "enable_screen_flash": True,     # 截屏时触发屏幕微闪反馈
     "notify_tray": True,             # 截屏后弹一条系统托盘气泡通知
     "play_sound": True,              # 是否播放提示音
-    "toast_duration_ms": 3500,       # 悬浮预览停留毫秒数
+    "toast_duration_ms": 3500,       # 顶部确认弹窗停留毫秒数
+    "png_compress_level": 3,         # PNG 压缩级别 0-9：越低存盘越快、文件越大（实测 6→3 省一半存盘时间）
     "pictures_dir": os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Pictures', 'Screenshots')
 }
 
@@ -426,7 +438,7 @@ class ScreenFlashOverlay(QWidget):
 # -------------------------------------------------------------
 # 4. 现代化浮动预览 Toast 卡片
 # -------------------------------------------------------------
-class ToastPreviewWindow(QWidget):
+class CaptureConfirmCard(QWidget):
     """截屏成功确认弹窗（屏幕顶部居中，带缩略图，可点击进入二次编辑批注）。
 
     两条硬约束都来自踩过的坑：
@@ -446,7 +458,11 @@ class ToastPreviewWindow(QWidget):
         super().__init__(parent)
         self.file_path = file_path
         self.pil_img = pil_img
-        self.pixmap = pil_to_qpixmap(pil_img)
+        # 缩略图先做整数倍降采样再转 QPixmap：全尺寸 4.9MP 转换要 ~23ms/20MB，
+        # reduce(4) 只要 ~2.6ms/0.9MB（860x360，仍大于缩略图控件尺寸）。
+        factor = max(1, min(pil_img.width // 800, pil_img.height // 300, 8))
+        thumb = pil_img.reduce(factor) if factor > 1 else pil_img
+        self.pixmap = pil_to_qpixmap(thumb)
         self._anim_done = False
 
         self.setWindowFlags(
@@ -569,6 +585,7 @@ class ToastPreviewWindow(QWidget):
         card_layout.addLayout(text_layout, 1)
         main_layout.addWidget(self.card)
 
+        # 配置键沿用历史名 toast_duration_ms（老 config.json 兼容），语义是确认弹窗停留时长
         duration = CURRENT_CONFIG.get("toast_duration_ms", 3500)
         self.auto_close_timer = QTimer(self)
         self.auto_close_timer.setSingleShot(True)
@@ -1149,16 +1166,18 @@ class EditorWindow(QWidget):
 # -------------------------------------------------------------
 class ScreenshotCoordinator(QObject):
     sig_capture_completed = pyqtSignal(str, object, bool) # (file_path, pil_img, direct_open_editor)
+    sig_capture_started = pyqtSignal()                    # 抓屏已完成（剪贴板写入 / 存盘还在路上）
 
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.active_toasts = []
+        self.active_cards = []
         self.active_editors = []
         # 微闪层必须在这里强引用住：parentless QWidget 一旦被 Python GC 掉，
         # SIP 会析构底层 C++ 对象，Qt 窗口状态随之损坏（最终 0xC0000409 中止进程）。
         self.active_overlays = []
         self.sig_capture_completed.connect(self.on_capture_completed)
+        self.sig_capture_started.connect(self.on_capture_started)
         self.init_tray_icon()
 
     def init_tray_icon(self):
@@ -1274,15 +1293,21 @@ class ScreenshotCoordinator(QObject):
         log(f"⚙️ 截屏后系统通知已更新为: {checked}")
 
     @qt_safe
-    def on_capture_completed(self, file_path, pil_img, direct_open_editor):
-        # 屏幕微闪正反馈
+    def on_capture_started(self):
+        """抓屏完成的第一时间给快门反馈（不等剪贴板写入与 PNG 存盘）。
+
+        实测（3440x1440）：抓屏 ~45ms，但 CF_DIB 写入 ~80ms、PNG 存盘 ~430ms，
+        合计 ~550ms。把微闪提到这里，按下 PrtSc 约 50ms 内即可看到反馈。
+        """
         if CURRENT_CONFIG.get("enable_screen_flash", True):
             self.show_flash_feedback()
 
+    @qt_safe
+    def on_capture_completed(self, file_path, pil_img, direct_open_editor):
         if direct_open_editor:
             self.open_editor_ui(file_path, pil_img)
         else:
-            self.show_toast_ui(file_path, pil_img)
+            self.show_confirm_card(file_path, pil_img)
             self.notify_success(file_path)
 
     def show_flash_feedback(self):
@@ -1305,7 +1330,11 @@ class ScreenshotCoordinator(QObject):
             log(f"⚠️ 屏幕微闪显示异常: {e}")
 
     def notify_success(self, file_path):
-        """系统托盘气泡通知：即便确认弹窗被其他全屏程序盖住，也留下一条系统级回执。"""
+        """系统托盘气泡通知：即便确认弹窗被其他全屏程序盖住，也留下一条系统级回执。
+
+        注意：Windows「通知」与专注助手会直接屏蔽托盘气泡（开发机实测被屏蔽），
+        因此它只是辅助频道，可见反馈以确认弹窗 + 微闪 + 提示音为主。
+        """
         if not CURRENT_CONFIG.get("notify_tray", True):
             return
         try:
@@ -1318,36 +1347,36 @@ class ScreenshotCoordinator(QObject):
         except Exception as e:
             log(f"⚠️ 托盘通知失败: {e}")
 
-    def show_toast_ui(self, file_path, pil_img):
+    def show_confirm_card(self, file_path, pil_img):
         # 批注画板已经开着时不再弹确认卡片：
         # 双击的两次按键各自走一条工作线程，前一次的确认弹窗可能晚于画板创建落地，
         # 结果会浮在全屏画板上盖住工具栏（弹窗是 TOPMOST）。
         if any(e.isVisible() for e in self.active_editors):
             return
 
-        for t in list(self.active_toasts):
+        for t in list(self.active_cards):
             try:
                 t.close()
                 t.deleteLater()
             except Exception:
                 pass
-        self.active_toasts.clear()
+        self.active_cards.clear()
 
-        toast = ToastPreviewWindow(file_path, pil_img)
-        toast.request_edit.connect(self.open_editor_ui)
-        toast.destroyed.connect(lambda: self.active_toasts.remove(toast) if toast in self.active_toasts else None)
-        self.active_toasts.append(toast)
-        toast.show()
+        card = CaptureConfirmCard(file_path, pil_img)
+        card.request_edit.connect(self.open_editor_ui)
+        card.destroyed.connect(lambda: self.active_cards.remove(card) if card in self.active_cards else None)
+        self.active_cards.append(card)
+        card.show()
 
     @qt_safe
     def open_editor_ui(self, file_path, pil_img):
-        for t in list(self.active_toasts):
+        for t in list(self.active_cards):
             try:
                 t.close()
                 t.deleteLater()
             except Exception:
                 pass
-        self.active_toasts.clear()
+        self.active_cards.clear()
 
         active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
         editor = EditorWindow(file_path, pil_img, target_screen=active_screen)
@@ -1363,6 +1392,28 @@ last_press_time = 0
 last_capture_time = 0
 capture_lock = threading.Lock()
 
+# 上一张截图缓存：双击唤出画板时直接复用，不再重复抓屏/存盘。
+_recent_lock = threading.Lock()
+_recent_capture = {"ts": 0.0, "path": None, "img": None}
+_capture_inflight = threading.Event()
+
+
+def _remember_capture(save_path, img):
+    with _recent_lock:
+        _recent_capture.update(ts=time.time(), path=save_path, img=img)
+
+
+def _reuse_recent_capture(max_age=1.0, wait=1.5):
+    """双击路径复用刚截好的那一张；若上一张还在飞行中，先等它落地。"""
+    if _capture_inflight.is_set():
+        _capture_inflight.wait(wait)
+    with _recent_lock:
+        ts, path, img = _recent_capture["ts"], _recent_capture["path"], _recent_capture["img"]
+    if path and img is not None and (time.time() - ts) <= max_age:
+        return path, img
+    return None
+
+
 def trigger_capture(force_direct_editor=False):
     global last_capture_time
     with capture_lock:
@@ -1371,22 +1422,48 @@ def trigger_capture(force_direct_editor=False):
             return
         last_capture_time = now
 
+    if force_direct_editor:
+        # 双击 = 「就给刚截的这张加批注」：直接复用上一张（典型 300ms 前刚抓的那帧），
+        # 省下一次抓屏 + 剪贴板写入 + PNG 存盘，画板能快 ~0.5s 打开，也不产生重复文件。
+        reused = _reuse_recent_capture()
+        if reused is not None:
+            path, img = reused
+            log(f"♻️ 双击画板直接复用上一张截图: {os.path.basename(path)}")
+            if coordinator:
+                coordinator.sig_capture_completed.emit(path, img, True)
+            return
+
+    t0 = time.perf_counter()
+    _capture_inflight.set()
     try:
         img = ImageGrab.grab(all_screens=True)
+        t_grab = time.perf_counter()
+
+        # 抓屏一完成就立刻给快门反馈，不等后面的剪贴板/存盘
+        play_feedback_sound()
+        if coordinator:
+            coordinator.sig_capture_started.emit()
+
         copy_image_to_clipboard(img)
-        
+        t_clip = time.perf_counter()
+
         timestamp_str = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
         save_path = os.path.join(PICTURES_DIR, f"Screenshot_{timestamp_str}.png")
-        img.save(save_path, "PNG")
-        
-        play_feedback_sound()
-        log(f"📸 强制截屏成功! 尺寸: {img.size[0]}x{img.size[1]} | 直开画板: {force_direct_editor} | 保存至: {save_path}")
-        
+        img.save(save_path, "PNG", compress_level=int(CURRENT_CONFIG.get("png_compress_level", 3)))
+        t_save = time.perf_counter()
+
+        _remember_capture(save_path, img)
+        log(f"📸 强制截屏成功! 尺寸: {img.size[0]}x{img.size[1]} | 直开画板: {force_direct_editor} "
+            f"| 抓屏 {(t_grab-t0)*1000:.0f}ms 剪贴板 {(t_clip-t_grab)*1000:.0f}ms 存盘 {(t_save-t_clip)*1000:.0f}ms "
+            f"| 保存至: {save_path}")
+
         if coordinator:
             coordinator.sig_capture_completed.emit(save_path, img, force_direct_editor)
 
     except Exception as e:
-        log(f"❌ 截屏过程出错: {e}")
+        log(f"❌ 截屏过程出错: {e}\n{traceback.format_exc()}")
+    finally:
+        _capture_inflight.clear()
 
 def handle_key_press_event():
     global last_press_time
@@ -1455,8 +1532,14 @@ if IS_WINDOWS:
     def watchdog_check():
         global hook_handle
         if not hook_handle:
-            log("⚠️ 看门狗探测到钩子未激活，正在重新挂载...")
+            globals()['_hook_retry'] = globals().get('_hook_retry', 0) + 1
+            n = globals()['_hook_retry']
+            # 首次立即提示，之后每分钟提示一次，避免持续失败时刷屏
+            if n == 1 or n % 6 == 0:
+                log(f"⚠️ 看门狗探测到钩子未激活，正在重新挂载（第 {n} 次尝试）...")
             install_hook()
+        else:
+            globals()['_hook_retry'] = 0
 
 else:
     linux_listener = None
@@ -1497,20 +1580,141 @@ else:
             log("⚠️ Linux 看门狗探测到监听器已退出，正在重启...")
             install_hook()
 
+_qt_message_handler = None
+_single_instance_mutex = None
+
+
+def acquire_single_instance(name="WinForceScreenshot_Service"):
+    """同一登录会话内只允许一个实例。
+
+    双实例会各自挂一个 WH_KEYBOARD_LL：一次按键截两张图、存两个文件、两个托盘图标。
+    """
+    global _single_instance_mutex
+    if not IS_WINDOWS:
+        return True
+    try:
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = [wintypes.LPCVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        handle = kernel32.CreateMutexW(None, False, f"Local\\{name}")
+        if not handle:
+            return True          # 拿不到互斥体就不拦，不阻断主流程
+        if kernel32.GetLastError() == 183:   # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _single_instance_mutex = handle
+        return True
+    except Exception as e:
+        log(f"⚠️ 单实例检查异常（已放行）: {e}")
+        return True
+
+
+def install_qt_message_handler():
+    """把 Qt 自身的告警/错误写进日志文件（pythonw 下这些信息默认直接丢失）。"""
+    global _qt_message_handler
+    try:
+        debug, info = QtCore.QtMsgType.QtDebugMsg, QtCore.QtMsgType.QtInfoMsg
+
+        def handler(mode, context, message):
+            if mode in (debug, info):
+                return
+            try:
+                log(f"⚠️ [Qt] {message}")
+            except Exception:
+                pass
+
+        _qt_message_handler = handler      # 保持引用，避免回调被 GC
+        QtCore.qInstallMessageHandler(handler)
+    except Exception:
+        pass
+
+
+def run_self_test(app):
+    """`--self-test`：不挂键盘钩子，直接跑一遍完整截图管线并打印各阶段耗时。"""
+    marks = {"t0": 0.0}
+
+    def _started():
+        if marks["t0"]:
+            dt = (time.perf_counter() - marks["t0"]) * 1000
+            print(f"[self-test] 快门反馈（微闪+提示音）: +{dt:.0f} ms", flush=True)
+
+    def _completed(file_path, _img, direct):
+        if marks["t0"]:
+            dt = (time.perf_counter() - marks["t0"]) * 1000
+            print(f"[self-test] 确认弹窗/画板: +{dt:.0f} ms (direct_open_editor={direct}) -> {file_path}", flush=True)
+        print("[self-test] 完成（分阶段耗时见日志文件）", flush=True)
+
+    coordinator.sig_capture_started.connect(_started)
+    coordinator.sig_capture_completed.connect(_completed)
+
+    def _go():
+        marks["t0"] = time.perf_counter()
+        threading.Thread(target=lambda: trigger_capture(False), daemon=True).start()
+
+    print("[self-test] 300ms 后触发一次完整截图（不经过键盘钩子）...", flush=True)
+    log("🧪 进入自检模式：不挂键盘钩子，直接触发一次完整截图管线")
+    QTimer.singleShot(300, _go)
+    QTimer.singleShot(8000, app.quit)
+
+
+def prewarm_overlay_windows():
+    """预热首个「分层浮层窗口」的创建路径。
+
+    Windows 上进程内**首个**带文字/缩略图的半透明浮层窗口，show() 实测要 ~345ms
+    （Qt 平台窗口 + DWM 分层窗口 + 首次文本渲染的一次性成本），第二个起只要 ~10ms。
+    不预热这笔钱就落在用户第一次按 PrtSc 时（表现为「按了好久才弹出」）。
+    这里在启动时于屏幕外创建并立即销毁一次，把冷启动成本提前付掉（~0.4s，不影响功能）。
+    """
+    try:
+        dummy = Image.new("RGB", (32, 18), (0, 0, 0))
+        off = QPoint(-20000, -20000)
+        t0 = time.perf_counter()
+        warmed = []
+        for w in (ScreenFlashOverlay(QApplication.primaryScreen()), CaptureConfirmCard("prewarm", dummy)):
+            w.move(off)
+            w.show()
+            warmed.append(w)
+        QApplication.processEvents()
+        for w in warmed:
+            w.close()
+            w.deleteLater()
+        QApplication.processEvents()
+        log(f"♨️ 浮层窗口预热完成（{(time.perf_counter() - t0) * 1000:.0f}ms，首个分层窗口的一次性成本已提前支付）")
+    except Exception as e:
+        log(f"⚠️ 浮层窗口预热失败（不影响功能）: {e}")
+
+
 def main():
     global coordinator
 
     install_crash_logging()
 
+    # --self-test 只跑一遍截图管线（不装钩子），故意不受单实例互斥体限制，
+    # 方便在服务运行期间随时做一次端到端自检。
+    self_test = "--self-test" in sys.argv
+    if not self_test and not acquire_single_instance():
+        log("⚠️ 已有实例在运行，本次启动直接退出（避免双钩子重复截屏）")
+        try:
+            print("Win-Force-Screenshot 已在运行，无需重复启动。")
+        except Exception:
+            pass
+        sys.exit(0)
+
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    install_qt_message_handler()
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(create_app_icon())
     app.aboutToQuit.connect(uninstall_hook)
 
     coordinator = ScreenshotCoordinator(app)
+
+    prewarm_overlay_windows()
+
+    if self_test:
+        run_self_test(app)
+        sys.exit(app.exec())
 
     if not install_hook():
         log("⚠️ 全局钩子安装失败，但应用界面仍可工作。")
