@@ -141,4 +141,4 @@ Released under the [MIT License](LICENSE) © 2026 [boheastill](https://github.co
 
 ---
 
-**Author**: [Bohea](https://boheastill.com) — independent industrial software engineer (Shenzhen). Operator HMIs · device integration · machine data into your customer's ERP. More runnable demos & engineering notes on the site.
+*Built by [Bohea](https://boheastill.com/?r=gh-win-shot) — independent engineer in Shenzhen.*
